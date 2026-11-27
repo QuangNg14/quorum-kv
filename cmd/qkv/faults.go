@@ -75,14 +75,17 @@ func writeFor(c *cluster, hc *http.Client, clients int, d time.Duration, prefix 
 	return acked, failed
 }
 
-// minorityPartition cuts the leader and one follower off from the other
-// nodes while clients keep writing.
+// minorityPartition cuts the leader and as many followers as still leave a
+// majority off from the other nodes while clients keep writing.
 func minorityPartition(c *cluster, hc *http.Client, clients int, w *writeLog) {
 	leader, err := c.waitLeader(10 * time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}
-	minority := []int{leader, leader%c.n + 1}
+	minority := []int{leader}
+	for len(minority) < (c.n-1)/2 {
+		minority = append(minority, minority[len(minority)-1]%c.n+1)
+	}
 	var majority []int
 	for _, id := range c.all() {
 		if !slices.Contains(minority, id) {
