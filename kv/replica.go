@@ -3,15 +3,16 @@ package kv
 import (
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/QuangNg14/quorum-kv/raft"
 )
 
 var (
 	ErrNotLeader = errors.New("not the leader")
-	// ErrLeaderChanged means the request's log entry was replaced by another
-	// leader's entry, so this attempt did not take effect. The client should
-	// retry with the same sequence number.
+	// ErrLeaderChanged means this node lost track of the request because
+	// leadership changed. The request may or may not have taken effect;
+	// retrying with the same sequence number is safe.
 	ErrLeaderChanged = errors.New("leader changed before the request committed")
 )
 
@@ -19,9 +20,11 @@ var (
 // concurrent use: the caller serializes Submit, Node.Tick, Node.Step and
 // Flush, then sends the messages Flush returns.
 type Replica struct {
-	Node    *raft.Node
-	machine *Machine
-	waiting map[uint64]waiter // log index -> request proposed at that index
+	Node          *raft.Node
+	machine       *Machine
+	waiting       map[uint64]waiter // log index -> request proposed at that index
+	applied       uint64
+	snapshotEvery uint64
 }
 
 type waiter struct {
@@ -29,8 +32,10 @@ type waiter struct {
 	done func(Result, error)
 }
 
-func NewReplica(n *raft.Node) *Replica {
-	return &Replica{Node: n, machine: NewMachine(), waiting: map[uint64]waiter{}}
+// NewReplica returns a replica that compacts the log into a snapshot every
+// snapshotEvery applied entries, or never if snapshotEvery is 0.
+func NewReplica(n *raft.Node, snapshotEvery uint64) *Replica {
+	return &Replica{Node: n, machine: NewMachine(), waiting: map[uint64]waiter{}, snapshotEvery: snapshotEvery}
 }
 
 // Submit proposes op. done is called from a later Flush once the op is
@@ -58,6 +63,23 @@ func (r *Replica) Flush() (raft.Ready, error) {
 	if err != nil {
 		return rd, err
 	}
+	if s := rd.Snapshot; s != nil {
+		if err := r.machine.Restore(s.Data); err != nil {
+			return rd, err
+		}
+		r.applied = s.Index
+		var skipped []uint64
+		for i := range r.waiting {
+			if i <= s.Index {
+				skipped = append(skipped, i)
+			}
+		}
+		slices.Sort(skipped)
+		for _, i := range skipped {
+			r.waiting[i].done(Result{}, ErrLeaderChanged)
+			delete(r.waiting, i)
+		}
+	}
 	for _, e := range rd.Entries {
 		var res Result
 		if len(e.Data) > 0 {
@@ -75,6 +97,10 @@ func (r *Replica) Flush() (raft.Ready, error) {
 				w.done(Result{}, ErrLeaderChanged)
 			}
 		}
+		r.applied = e.Index
+	}
+	if r.snapshotEvery > 0 && r.applied-r.Node.SnapshotIndex() >= r.snapshotEvery {
+		r.Node.Compact(r.applied, r.machine.Snapshot())
 	}
 	return rd, nil
 }

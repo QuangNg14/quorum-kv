@@ -15,14 +15,14 @@ import (
 // Matching every 100ms. After the faults stop, the cluster must commit a new
 // entry on every node.
 func TestRaftSafetyUnderFaults(t *testing.T) {
-	seeds := 300
+	seeds := 150
 	if testing.Short() {
-		seeds = 30
+		seeds = 15
 	}
 	var total Stats
-	for _, nodes := range []int{3, 5} {
+	for _, cfg := range configs {
 		for seed := range uint64(seeds) {
-			c := New(seed, nodes)
+			c := New(seed, cfg.nodes, cfg.snapshotEvery)
 			c.Faults = true
 			proposeEvery(c, 20)
 			c.RunFor(10_000)
@@ -32,13 +32,20 @@ func TestRaftSafetyUnderFaults(t *testing.T) {
 				c.Err = fmt.Errorf("no progress after faults stopped")
 			}
 			if c.Err != nil {
-				t.Fatalf("nodes=%d seed=%d: %v", nodes, seed, c.Err)
+				t.Fatalf("%+v seed=%d: %v", cfg, seed, c.Err)
 			}
 			add(&total, c.Stats)
 		}
 	}
-	t.Logf("%d runs of 10s virtual time: %+v", 2*seeds, total)
+	t.Logf("%d runs of 10s virtual time: %+v", len(configs)*seeds, total)
 }
+
+// configs are the cluster sizes and snapshot intervals each simulation test
+// covers.
+var configs = []struct {
+	nodes         int
+	snapshotEvery uint64
+}{{3, 0}, {5, 0}, {3, 25}, {5, 25}}
 
 // putOp encodes the n-th put proposed by this test.
 func putOp(n int) []byte {
@@ -91,4 +98,5 @@ func add(t *Stats, s Stats) {
 	t.LeaderChanges += s.LeaderChanges
 	t.Proposed += s.Proposed
 	t.Applied += s.Applied
+	t.SnapshotsSent += s.SnapshotsSent
 }

@@ -2,6 +2,7 @@
 package kv
 
 import (
+	"encoding/json"
 	"fmt"
 )
 
@@ -67,4 +68,26 @@ func (m *Machine) Apply(op Op) Result {
 	}
 	m.sessions[op.Client] = session{Seq: op.Seq, Result: r}
 	return r
+}
+
+type machineState struct {
+	Data     map[string]string  `json:"data"`
+	Sessions map[uint64]session `json:"sessions"`
+}
+
+func (m *Machine) Snapshot() []byte {
+	b, err := json.Marshal(machineState{Data: m.data, Sessions: m.sessions})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func (m *Machine) Restore(b []byte) error {
+	var s machineState
+	if err := json.Unmarshal(b, &s); err != nil {
+		return err
+	}
+	m.data, m.sessions = s.Data, s.Sessions
+	return nil
 }

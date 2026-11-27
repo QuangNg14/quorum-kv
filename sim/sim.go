@@ -25,6 +25,7 @@ type Stats struct {
 	Crashes, PowerLosses, Restarts int
 	Partitions, LeaderChanges      int
 	Proposed, Applied              int
+	SnapshotsSent                  int
 }
 
 type Cluster struct {
@@ -41,9 +42,11 @@ type Cluster struct {
 	// Err is the first invariant violation found.
 	Err error
 
-	leaders   map[uint64]int        // term -> leader, for Election Safety
-	committed map[uint64]raft.Entry // index -> entry applied by any node
-	lastIndex uint64                // highest index in committed
+	snapshotEvery uint64
+	leaders       map[uint64]int        // term -> leader, for Election Safety
+	committed     map[uint64]raft.Entry // index -> entry applied by any node
+	lastIndex     uint64                // highest index in committed
+	snapshots     map[uint64]string     // index -> state machine snapshot at that index
 
 	clients        []*client
 	history        []Record
@@ -59,12 +62,16 @@ type node struct {
 	applied uint64
 }
 
-func New(seed uint64, n int) *Cluster {
+// New starts a cluster of n nodes whose replicas compact their logs every
+// snapshotEvery entries, or never if it is 0.
+func New(seed uint64, n int, snapshotEvery uint64) *Cluster {
 	c := &Cluster{
-		rng:       rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
-		group:     make([]int, n),
-		leaders:   map[uint64]int{},
-		committed: map[uint64]raft.Entry{},
+		rng:           rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		group:         make([]int, n),
+		snapshotEvery: snapshotEvery,
+		leaders:       map[uint64]int{},
+		committed:     map[uint64]raft.Entry{},
+		snapshots:     map[uint64]string{},
 	}
 	for i := range n {
 		c.nodes = append(c.nodes, &node{id: i + 1, disk: raft.NewMemDisk()})
@@ -160,7 +167,7 @@ func (c *Cluster) start(nd *node) {
 		HeartbeatTicks: heartbeatTicks,
 		Rand:           rand.New(rand.NewPCG(c.rng.Uint64(), c.rng.Uint64())),
 	}, st)
-	nd.r = kv.NewReplica(nd.rn)
+	nd.r = kv.NewReplica(nd.rn, c.snapshotEvery)
 	nd.applied = 0
 	nd.inc++
 	inc := nd.inc
@@ -200,6 +207,9 @@ func (c *Cluster) flush(nd *node) {
 	for _, m := range rd.Messages {
 		c.send(m)
 	}
+	if rd.Snapshot != nil {
+		c.restore(nd, *rd.Snapshot)
+	}
 	for _, e := range rd.Entries {
 		c.apply(nd, e)
 	}
@@ -232,6 +242,9 @@ func (c *Cluster) deliver(m raft.Message) {
 		return
 	}
 	c.Stats.Delivered++
+	if m.Type == raft.MsgSnap {
+		c.Stats.SnapshotsSent++
+	}
 	to.rn.Step(m)
 	c.flush(to)
 	// Crash right after handling a message, then restart quickly; this hits
@@ -317,6 +330,22 @@ func (c *Cluster) apply(nd *node, e raft.Entry) {
 	c.Stats.Applied++
 }
 
+// restore checks that a snapshot a node loads covers only committed entries
+// and equals every other snapshot taken at the same index.
+func (c *Cluster) restore(nd *node, s raft.Snapshot) {
+	if e, ok := c.committed[s.Index]; ok && e.Term != s.Term {
+		c.fail("node %d restored snapshot (%d, term %d) but entry %d committed in term %d", nd.id, s.Index, s.Term, s.Index, e.Term)
+	}
+	if s.Index > c.lastIndex {
+		c.fail("node %d restored snapshot at %d beyond the last applied index %d", nd.id, s.Index, c.lastIndex)
+	}
+	if prev, ok := c.snapshots[s.Index]; ok && prev != string(s.Data) {
+		c.fail("node %d restored a snapshot at %d that differs from another node's", nd.id, s.Index)
+	}
+	c.snapshots[s.Index] = string(s.Data)
+	nd.applied = s.Index
+}
+
 // checkLeader checks Election Safety (at most one leader per term) and
 // Leader Completeness (a new leader holds every entry already committed).
 func (c *Cluster) checkLeader(nd *node) {
@@ -332,7 +361,7 @@ func (c *Cluster) checkLeader(nd *node) {
 	}
 	c.leaders[term] = nd.id
 	c.Stats.LeaderChanges++
-	for i := uint64(1); i <= c.lastIndex; i++ {
+	for i := nd.rn.SnapshotIndex(); i <= c.lastIndex; i++ {
 		e, ok := c.committed[i]
 		if !ok {
 			continue
@@ -357,7 +386,7 @@ func (c *Cluster) CheckLogMatching() {
 			if a.rn == nil || b.rn == nil {
 				continue
 			}
-			lo := uint64(1)
+			lo := max(a.rn.SnapshotIndex(), b.rn.SnapshotIndex())
 			hi := min(a.rn.LastIndex(), b.rn.LastIndex())
 			k := hi
 			for ; k >= lo; k-- {

@@ -43,6 +43,8 @@ const maxEntriesPerMsg = 512
 // Ready is the output of a Node since the previous call to Ready.
 type Ready struct {
 	Messages []Message
+	// Snapshot, if set, replaces the state machine before Entries are applied.
+	Snapshot *Snapshot
 	Entries  []Entry // newly committed entries, to be applied in order
 }
 
@@ -56,10 +58,12 @@ type Node struct {
 	leader   int
 
 	// log[0] is a sentinel holding the index and term of the last entry
-	// before the log, which is (0, 0) until the log is compacted.
-	log     []Entry
-	commit  uint64
-	applied uint64
+	// covered by the snapshot, which is (0, 0) until the log is compacted.
+	log      []Entry
+	snapshot Snapshot
+	restore  bool // the next Ready must return the snapshot
+	commit   uint64
+	applied  uint64
 
 	elapsed   int // ticks since the election timer was reset
 	timeout   int
@@ -75,9 +79,10 @@ type Node struct {
 
 // New creates a node from the state recovered by st.
 func New(cfg Config, st *Storage) *Node {
-	hs, entries := st.State()
-	n := &Node{cfg: cfg, st: st, term: hs.Term, votedFor: hs.Vote}
-	n.log = append([]Entry{{}}, entries...)
+	hs, snap, entries := st.State()
+	n := &Node{cfg: cfg, st: st, term: hs.Term, votedFor: hs.Vote, snapshot: snap}
+	n.log = append([]Entry{{Index: snap.Index, Term: snap.Term}}, entries...)
+	n.commit, n.applied, n.restore = snap.Index, snap.Index, snap.Index > 0
 	n.becomeFollower(n.term, 0)
 	return n
 }
@@ -88,6 +93,9 @@ func (n *Node) State() State      { return n.state }
 func (n *Node) Leader() int       { return n.leader }
 func (n *Node) Commit() uint64    { return n.commit }
 func (n *Node) LastIndex() uint64 { return n.lastIndex() }
+
+// SnapshotIndex returns the index of the last entry covered by the snapshot.
+func (n *Node) SnapshotIndex() uint64 { return n.firstIndex() }
 
 // TermAt returns the term of the entry at index i, or false if i is before
 // the start of the log or after its end.
@@ -153,7 +161,7 @@ func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
 func (n *Node) Step(m Message) {
 	if m.Term > n.term {
 		leader := 0
-		if m.Type == MsgApp {
+		if m.Type == MsgApp || m.Type == MsgSnap {
 			leader = m.From
 		}
 		n.becomeFollower(m.Term, leader)
@@ -167,7 +175,23 @@ func (n *Node) Step(m Message) {
 		n.handleAppend(m)
 	case MsgAppResp:
 		n.handleAppendResp(m)
+	case MsgSnap:
+		n.handleSnapshot(m)
 	}
+}
+
+// Compact replaces the log up to and including index, which must already be
+// applied, with data, a snapshot of the state machine at that index.
+func (n *Node) Compact(index uint64, data []byte) {
+	if index <= n.firstIndex() {
+		return
+	}
+	if index > n.applied {
+		panic(fmt.Sprintf("raft: compacting to %d beyond applied index %d", index, n.applied))
+	}
+	n.snapshot = Snapshot{Index: index, Term: n.termAt(index), Data: data}
+	n.log = append([]Entry{{Index: index, Term: n.snapshot.Term}}, n.log[index-n.firstIndex()+1:]...)
+	n.st.SaveSnapshot(n.snapshot, n.hardState(), n.log[1:])
 }
 
 // Ready syncs storage, then returns pending messages and newly committed
@@ -186,6 +210,12 @@ func (n *Node) Ready() (Ready, error) {
 	}
 	rd := Ready{Messages: n.msgs}
 	n.msgs = nil
+	if n.restore {
+		s := n.snapshot
+		rd.Snapshot = &s
+		n.applied = s.Index
+		n.restore = false
+	}
 	if n.commit > n.applied {
 		rd.Entries = slices.Clone(n.log[n.applied+1-n.firstIndex() : n.commit+1-n.firstIndex()])
 		n.applied = n.commit
@@ -313,6 +343,29 @@ func (n *Node) handleAppend(m Message) {
 	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Match: last})
 }
 
+func (n *Node) handleSnapshot(m Message) {
+	if m.Term < n.term {
+		n.send(Message{Type: MsgAppResp, To: m.From})
+		return
+	}
+	n.becomeFollower(m.Term, m.From)
+	s := m.Snapshot
+	// A snapshot at or below commit adds nothing; the log already matches
+	// the leader's up to s.Index because those entries are committed.
+	if s.Index > n.commit {
+		if s.Index <= n.lastIndex() && n.termAt(s.Index) == s.Term {
+			n.log = append([]Entry{{Index: s.Index, Term: s.Term}}, n.log[s.Index-n.firstIndex()+1:]...)
+		} else {
+			n.log = []Entry{{Index: s.Index, Term: s.Term}}
+		}
+		n.snapshot = s
+		n.commit = s.Index
+		n.restore = true
+		n.st.SaveSnapshot(s, n.hardState(), n.log[1:])
+	}
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Match: s.Index})
+}
+
 func (n *Node) handleAppendResp(m Message) {
 	if n.state != Leader || m.Term != n.term {
 		return
@@ -335,11 +388,17 @@ func (n *Node) handleAppendResp(m Message) {
 	}
 }
 
-// sendAppend sends the entries from next[p] onwards and advances next[p]
-// without waiting for the reply, so several AppendEntries can be in flight.
-// A lost message shows up as a rejection, which moves next[p] back.
+// sendAppend sends the entries from next[p] onwards, or the snapshot if the
+// log no longer holds them, and advances next[p] without waiting for the
+// reply, so several messages can be in flight. A lost message shows up as a
+// rejection, which moves next[p] back.
 func (n *Node) sendAppend(p int) {
 	next := n.next[p]
+	if next <= n.firstIndex() {
+		n.send(Message{Type: MsgSnap, To: p, Snapshot: n.snapshot})
+		n.next[p] = n.snapshot.Index + 1
+		return
+	}
 	end := min(n.lastIndex()+1, next+maxEntriesPerMsg)
 	n.send(Message{
 		Type:      MsgApp,

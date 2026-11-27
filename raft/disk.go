@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 )
 
@@ -17,6 +18,8 @@ type Disk interface {
 	// Sync makes earlier appends to name durable.
 	Sync(name string) error
 	Truncate(name string, size int64) error
+	// WriteFile atomically and durably replaces the contents of name.
+	WriteFile(name string, data []byte) error
 }
 
 // OSDisk stores files in a directory and syncs with fsync.
@@ -60,6 +63,45 @@ func (d *OSDisk) Sync(name string) error {
 func (d *OSDisk) Truncate(name string, size int64) error {
 	d.close(name)
 	return os.Truncate(filepath.Join(d.dir, name), size)
+}
+
+// WriteFile writes a temporary file, fsyncs it and renames it over name.
+func (d *OSDisk) WriteFile(name string, data []byte) error {
+	d.close(name)
+	path := filepath.Join(d.dir, name)
+	f, err := os.Create(path + ".tmp")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
+	return d.syncDir()
+}
+
+// syncDir makes a rename durable. Go cannot fsync a directory on Windows, so
+// there the rename is atomic but may reach disk only when NTFS flushes its
+// metadata.
+func (d *OSDisk) syncDir() error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	f, err := os.Open(d.dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // Close closes open files. Unsynced appends may be lost.
@@ -134,6 +176,11 @@ func (d *MemDisk) Truncate(name string, size int64) error {
 	f := d.file(name)
 	f.data = f.data[:size]
 	f.synced = min(f.synced, int(size))
+	return nil
+}
+
+func (d *MemDisk) WriteFile(name string, data []byte) error {
+	d.files[name] = &memFile{data: slices.Clone(data), synced: len(data)}
 	return nil
 }
 

@@ -72,15 +72,15 @@ var kvModel = porcupine.Model{
 // whose outcome is unknown. After the faults stop, every client must
 // complete operations again.
 func TestLinearizableUnderFaults(t *testing.T) {
-	seeds := 250
+	seeds := 125
 	if testing.Short() {
-		seeds = 10
+		seeds = 5
 	}
 	var runs, ops, acked, unknown, reads, puts, cas, casOK int
 	var total Stats
-	for _, nodes := range []int{3, 5} {
+	for _, cfg := range configs {
 		for seed := range uint64(seeds) {
-			c := New(seed, nodes)
+			c := New(seed, cfg.nodes, cfg.snapshotEvery)
 			c.Faults = true
 			c.AddClients(5, 3)
 			c.RunFor(5_000)
@@ -90,7 +90,7 @@ func TestLinearizableUnderFaults(t *testing.T) {
 			c.StopClients()
 			c.RunUntil(c.ClientsIdle, 5_000)
 			if c.Err != nil {
-				t.Fatalf("nodes=%d seed=%d: %v", nodes, seed, c.Err)
+				t.Fatalf("%+v seed=%d: %v", cfg, seed, c.Err)
 			}
 
 			history := c.History()
@@ -127,15 +127,15 @@ func TestLinearizableUnderFaults(t *testing.T) {
 				})
 			}
 			if len(progressed) != len(c.clients) {
-				t.Fatalf("nodes=%d seed=%d: only %d of %d clients completed an operation after faults stopped",
-					nodes, seed, len(progressed), len(c.clients))
+				t.Fatalf("%+v seed=%d: only %d of %d clients completed an operation after faults stopped",
+					cfg, seed, len(progressed), len(c.clients))
 			}
 			result, info := porcupine.CheckOperationsVerbose(kvModel, pops, time.Minute)
 			if result != porcupine.Ok {
-				path := filepath.Join(os.TempDir(), fmt.Sprintf("quorum-kv-n%d-seed%d.html", nodes, seed))
+				path := filepath.Join(os.TempDir(), fmt.Sprintf("quorum-kv-n%d-s%d-seed%d.html", cfg.nodes, cfg.snapshotEvery, seed))
 				porcupine.VisualizePath(kvModel, info, path)
-				t.Fatalf("nodes=%d seed=%d: history of %d operations is %s; visualization: %s",
-					nodes, seed, len(pops), result, path)
+				t.Fatalf("%+v seed=%d: history of %d operations is %s; visualization: %s",
+					cfg, seed, len(pops), result, path)
 			}
 			runs++
 			ops += len(pops)

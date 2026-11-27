@@ -194,3 +194,51 @@ func TestMinorityLeaderStepsDown(t *testing.T) {
 		t.Fatalf("isolated node is still %v", n.State())
 	}
 }
+
+func TestInstallSnapshot(t *testing.T) {
+	log := []Entry{{1, 1, nil}, {2, 1, nil}, {3, 1, nil}}
+	tests := []struct {
+		name      string
+		snap      Snapshot
+		wantTerms []uint64 // terms of entries kept after the snapshot
+	}{
+		{"conflicting log is discarded", Snapshot{Index: 2, Term: 2, Data: []byte("s")}, nil},
+		{"matching suffix is kept", Snapshot{Index: 2, Term: 1, Data: []byte("s")}, []uint64{1}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := diskWith(t, HardState{Term: 1}, log...)
+			n := newTestNode(t, 2, d)
+			n.Step(Message{Type: MsgSnap, From: 1, To: 2, Term: 2, Snapshot: tc.snap})
+			rd := ready(t, n)
+			if rd.Snapshot == nil || rd.Snapshot.Index != 2 || n.Commit() != 2 {
+				t.Fatalf("snapshot %+v, commit %d", rd.Snapshot, n.Commit())
+			}
+			if m := rd.Messages[0]; !m.Success || m.Match != 2 {
+				t.Fatalf("reply %+v", m)
+			}
+			if got := terms(n); !slices.Equal(got, tc.wantTerms) {
+				t.Fatalf("log terms = %v, want %v", got, tc.wantTerms)
+			}
+			n = newTestNode(t, 2, d)
+			rd = ready(t, n)
+			if rd.Snapshot == nil || string(rd.Snapshot.Data) != "s" || !slices.Equal(terms(n), tc.wantTerms) {
+				t.Fatalf("after restart: snapshot %+v, log terms %v", rd.Snapshot, terms(n))
+			}
+		})
+	}
+}
+
+func TestLeaderSendsSnapshotToLaggingFollower(t *testing.T) {
+	n := newTestNode(t, 1, diskWith(t, HardState{Term: 1}, Entry{Index: 1, Term: 1}, Entry{Index: 2, Term: 1}))
+	electAsLeader(t, n) // no-op at index 3
+	n.Step(Message{Type: MsgAppResp, From: 2, To: 1, Term: n.Term(), Success: true, Match: 3})
+	ready(t, n)
+	n.Compact(3, []byte("state"))
+
+	n.Step(Message{Type: MsgAppResp, From: 3, To: 1, Term: n.Term(), Match: 1})
+	msgs := ready(t, n).Messages
+	if len(msgs) == 0 || msgs[0].Type != MsgSnap || msgs[0].Snapshot.Index != 3 || string(msgs[0].Snapshot.Data) != "state" {
+		t.Fatalf("messages %+v, want a snapshot at index 3", msgs)
+	}
+}

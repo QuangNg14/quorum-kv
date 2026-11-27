@@ -26,7 +26,7 @@ func TestStorageRecoversState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hs, entries := openStorage(t, d).State()
+	hs, _, entries := openStorage(t, d).State()
 	if hs != (HardState{Term: 2}) {
 		t.Fatalf("hard state = %+v", hs)
 	}
@@ -53,7 +53,7 @@ func TestStorageDiscardsTornTail(t *testing.T) {
 		d.Append(walFile, wal)
 		d.Sync(walFile)
 		st := openStorage(t, d)
-		if _, entries := st.State(); len(entries) != 1 {
+		if _, _, entries := st.State(); len(entries) != 1 {
 			t.Fatalf("%s: recovered %d entries, want 1", name, len(entries))
 		}
 		if len(d.files[walFile].data) != good {
@@ -61,7 +61,7 @@ func TestStorageDiscardsTornTail(t *testing.T) {
 		}
 		st.Append([]Entry{{2, 2, []byte("again")}})
 		st.Sync()
-		if _, entries := openStorage(t, d).State(); len(entries) != 2 || entries[1].Term != 2 {
+		if _, _, entries := openStorage(t, d).State(); len(entries) != 2 || entries[1].Term != 2 {
 			t.Fatalf("%s: append after recovery lost: %+v", name, entries)
 		}
 	}
@@ -87,6 +87,35 @@ func TestMemDiskCrashKeepsSyncedData(t *testing.T) {
 		b, _ := d.ReadFile("f")
 		if len(b) < len("synced") || string(b[:6]) != "synced" {
 			t.Fatalf("crash lost synced data: %q", b)
+		}
+	}
+}
+
+// TestStorageCrashBetweenSnapshotAndLogRewrite recovers from a crash after
+// SaveSnapshot wrote the snapshot but before it rewrote the log.
+func TestStorageCrashBetweenSnapshotAndLogRewrite(t *testing.T) {
+	log := []Entry{{1, 1, nil}, {2, 1, nil}, {3, 2, nil}, {4, 2, nil}}
+	tests := []struct {
+		snap Snapshot
+		want int // entries kept after the snapshot
+	}{
+		{Snapshot{Index: 3, Term: 2}, 1}, // the old log holds the snapshot's last entry
+		{Snapshot{Index: 3, Term: 3}, 0}, // the old log conflicts with the snapshot
+		{Snapshot{Index: 6, Term: 3}, 0}, // the snapshot is past the old log
+	}
+	for _, tc := range tests {
+		d := NewMemDisk()
+		st := openStorage(t, d)
+		st.Append(log)
+		st.Sync()
+		d.WriteFile(snapFile, encodeSnapshot(tc.snap))
+
+		_, snap, entries := openStorage(t, d).State()
+		if snap.Index != tc.snap.Index || len(entries) != tc.want {
+			t.Fatalf("snapshot %+v: recovered snapshot index %d and %d entries, want %d", tc.snap, snap.Index, len(entries), tc.want)
+		}
+		if tc.want > 0 && entries[0].Index != tc.snap.Index+1 {
+			t.Fatalf("snapshot %+v: first entry %d", tc.snap, entries[0].Index)
 		}
 	}
 }
