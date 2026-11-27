@@ -3,6 +3,7 @@ package kv
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 
 	"github.com/QuangNg14/quorum-kv/raft"
@@ -68,17 +69,6 @@ func (r *Replica) Flush() (raft.Ready, error) {
 			return rd, err
 		}
 		r.applied = s.Index
-		var skipped []uint64
-		for i := range r.waiting {
-			if i <= s.Index {
-				skipped = append(skipped, i)
-			}
-		}
-		slices.Sort(skipped)
-		for _, i := range skipped {
-			r.waiting[i].done(Result{}, ErrLeaderChanged)
-			delete(r.waiting, i)
-		}
 	}
 	for _, e := range rd.Entries {
 		var res Result
@@ -98,6 +88,15 @@ func (r *Replica) Flush() (raft.Ready, error) {
 			}
 		}
 		r.applied = e.Index
+	}
+	// A node that is no longer leader cannot tell when, or whether, its
+	// remaining requests will commit, so it hands them back to the clients.
+	if r.Node.State() != raft.Leader && len(r.waiting) > 0 {
+		indexes := slices.Sorted(maps.Keys(r.waiting))
+		for _, i := range indexes {
+			r.waiting[i].done(Result{}, ErrLeaderChanged)
+			delete(r.waiting, i)
+		}
 	}
 	if r.snapshotEvery > 0 && r.applied-r.Node.SnapshotIndex() >= r.snapshotEvery {
 		r.Node.Compact(r.applied, r.machine.Snapshot())
