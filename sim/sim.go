@@ -6,9 +6,11 @@ package sim
 
 import (
 	"container/heap"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 
+	"github.com/QuangNg14/quorum-kv/kv"
 	"github.com/QuangNg14/quorum-kv/raft"
 )
 
@@ -42,13 +44,18 @@ type Cluster struct {
 	leaders   map[uint64]int        // term -> leader, for Election Safety
 	committed map[uint64]raft.Entry // index -> entry applied by any node
 	lastIndex uint64                // highest index in committed
+
+	clients        []*client
+	history        []Record
+	clientsStopped bool
 }
 
 type node struct {
 	id      int
 	disk    *raft.MemDisk
 	rn      *raft.Node // nil while crashed
-	inc     int        // incarnation, so a crashed node's pending ticks are ignored
+	r       *kv.Replica
+	inc     int // incarnation, so a crashed node's pending ticks are ignored
 	applied uint64
 }
 
@@ -153,6 +160,7 @@ func (c *Cluster) start(nd *node) {
 		HeartbeatTicks: heartbeatTicks,
 		Rand:           rand.New(rand.NewPCG(c.rng.Uint64(), c.rng.Uint64())),
 	}, st)
+	nd.r = kv.NewReplica(nd.rn)
 	nd.applied = 0
 	nd.inc++
 	inc := nd.inc
@@ -169,7 +177,7 @@ func (c *Cluster) start(nd *node) {
 }
 
 func (c *Cluster) crash(nd *node) {
-	nd.rn = nil
+	nd.rn, nd.r = nil, nil
 	nd.inc++
 	nd.disk.Crash(c.rng)
 	c.Stats.Crashes++
@@ -179,10 +187,14 @@ func (c *Cluster) crash(nd *node) {
 // made durable, its messages enter the network and its committed entries are
 // checked against every other node's.
 func (c *Cluster) flush(nd *node) {
-	rd, err := nd.rn.Ready()
-	if err != nil {
+	rd, err := nd.r.Flush()
+	if errors.Is(err, raft.ErrPowerLoss) {
 		c.Stats.PowerLosses++
 		c.crash(nd)
+		return
+	}
+	if err != nil {
+		c.fail("node %d: %v", nd.id, err)
 		return
 	}
 	for _, m := range rd.Messages {

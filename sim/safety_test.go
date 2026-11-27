@@ -1,8 +1,11 @@
 package sim
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
+
+	"github.com/QuangNg14/quorum-kv/kv"
 )
 
 // TestRaftSafetyUnderFaults runs many seeded clusters through message loss,
@@ -25,7 +28,7 @@ func TestRaftSafetyUnderFaults(t *testing.T) {
 			c.RunFor(10_000)
 			c.Heal()
 			c.RunFor(1_000)
-			if c.Err == nil && !commitsEverywhere(c, fmt.Sprintf("final-%d", seed)) {
+			if c.Err == nil && !commitsEverywhere(c, putOp(0)) {
 				c.Err = fmt.Errorf("no progress after faults stopped")
 			}
 			if c.Err != nil {
@@ -37,24 +40,30 @@ func TestRaftSafetyUnderFaults(t *testing.T) {
 	t.Logf("%d runs of 10s virtual time: %+v", 2*seeds, total)
 }
 
+// putOp encodes the n-th put proposed by this test.
+func putOp(n int) []byte {
+	b, _ := json.Marshal(kv.Op{Kind: kv.Put, Key: "k", Value: fmt.Sprint(n), Client: 1, Seq: uint64(n)})
+	return b
+}
+
 // proposeEvery proposes a unique value every ms virtual milliseconds.
 func proposeEvery(c *Cluster, ms int64) {
 	n := 0
 	var tick func()
 	tick = func() {
 		n++
-		c.Propose(fmt.Appendf(nil, "v%d", n))
+		c.Propose(putOp(n))
 		c.after(ms, tick)
 	}
 	c.after(ms, tick)
 }
 
-func commitsEverywhere(c *Cluster, value string) bool {
+func commitsEverywhere(c *Cluster, value []byte) bool {
 	for range 5 {
 		var index uint64
 		propose := func() bool {
 			var ok bool
-			index, ok = c.Propose([]byte(value))
+			index, ok = c.Propose(value)
 			return ok
 		}
 		if !c.RunUntil(propose, 2_000) {
@@ -62,7 +71,7 @@ func commitsEverywhere(c *Cluster, value string) bool {
 		}
 		committed := func() bool {
 			e, ok := c.committed[index]
-			return ok && string(e.Data) == value && c.Applied(index)
+			return ok && string(e.Data) == string(value) && c.Applied(index)
 		}
 		if c.RunUntil(committed, 2_000) {
 			return true
