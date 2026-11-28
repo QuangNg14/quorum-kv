@@ -31,3 +31,16 @@ func TestMachineCAS(t *testing.T) {
 		t.Fatalf("value = %q, want %q", got, "c")
 	}
 }
+
+// TestMachineIgnoresStaleSequence covers a request that timed out at its
+// client and reaches the log only after the client's next request was
+// applied. It must have no effect.
+func TestMachineIgnoresStaleSequence(t *testing.T) {
+	m := NewMachine()
+	m.Apply(Op{Kind: Put, Key: "k", Value: "new", Client: 1, Seq: 2})
+	m.Apply(Op{Kind: Put, Key: "k", Value: "old", Client: 1, Seq: 1})
+	m.Apply(Op{Kind: CAS, Key: "k", Expect: "new", Value: "old", Client: 1, Seq: 1})
+	if got := m.Apply(Op{Kind: Get, Key: "k", Client: 2, Seq: 1}).Value; got != "new" {
+		t.Fatalf("value = %q, want %q", got, "new")
+	}
+}
