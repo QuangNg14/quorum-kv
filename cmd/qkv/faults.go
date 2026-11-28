@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -21,17 +22,32 @@ func runFaults(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer c.close()
-	if _, err := c.waitLeader(10 * time.Second); err != nil {
+	err = faults(c, *clients, *trials)
+	c.close()
+	if err != nil {
 		log.Fatal(err)
 	}
-	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: *clients}, Timeout: 500 * time.Millisecond}
-	w := &writeLog{acked: map[string]string{}, unknown: map[string]string{}}
+}
 
-	minorityPartition(c, hc, *clients, w)
-	noMajority(c, hc, *clients, w)
-	verify(c, hc, w)
-	failover(c, hc, *trials)
+// faults runs every scenario and returns an error if a scenario could not
+// run, a write was acknowledged without a majority, or an acknowledged write
+// was lost.
+func faults(c *cluster, clients, trials int) error {
+	if _, err := c.waitLeader(10 * time.Second); err != nil {
+		return err
+	}
+	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: clients}, Timeout: 500 * time.Millisecond}
+	w := &writeLog{acked: map[string]string{}, unknown: map[string]string{}}
+	if err := minorityPartition(c, hc, clients, w); err != nil {
+		return err
+	}
+	if err := noMajority(c, hc, clients, w); err != nil {
+		return err
+	}
+	if err := verify(c, hc, w); err != nil {
+		return err
+	}
+	return failover(c, hc, trials)
 }
 
 // writeLog records every write the fault scenarios issue. Each write goes
@@ -77,10 +93,10 @@ func writeFor(c *cluster, hc *http.Client, clients int, d time.Duration, prefix 
 
 // minorityPartition cuts the leader and as many followers as still leave a
 // majority off from the other nodes while clients keep writing.
-func minorityPartition(c *cluster, hc *http.Client, clients int, w *writeLog) {
+func minorityPartition(c *cluster, hc *http.Client, clients int, w *writeLog) error {
 	leader, err := c.waitLeader(10 * time.Second)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	minority := []int{leader}
 	for len(minority) < (c.n-1)/2 {
@@ -93,19 +109,23 @@ func minorityPartition(c *cluster, hc *http.Client, clients int, w *writeLog) {
 		}
 	}
 	var cut, healed time.Time
+	var partitionErr error
 	schedule := make(chan struct{})
 	go func() {
 		defer close(schedule)
 		time.Sleep(3 * time.Second)
 		cut = time.Now()
-		c.partition(minority, majority)
+		err := c.partition(minority, majority)
 		time.Sleep(6 * time.Second)
 		healed = time.Now()
-		c.partition(c.all())
+		partitionErr = errors.Join(err, c.partition(c.all()))
 	}()
 	start := time.Now()
 	acked, failed := writeFor(c, hc, clients, 12*time.Second, "minority", w)
 	<-schedule
+	if partitionErr != nil {
+		return partitionErr
+	}
 
 	var before, during, after int
 	var gap time.Duration // longest time without an acknowledged write while partitioned
@@ -133,13 +153,14 @@ func minorityPartition(c *cluster, hc *http.Client, clients int, w *writeLog) {
 		float64(before)/cut.Sub(start).Seconds(), float64(during)/healed.Sub(cut).Seconds(),
 		float64(after)/time.Since(healed).Seconds(), acked, failed)
 	fmt.Printf("  longest pause in acknowledged writes: %s, starting %s after the cut\n", ms(gap), ms(gapStart.Sub(cut)))
+	return nil
 }
 
 // noMajority splits the cluster so that no group holds a majority, then
 // keeps writing. No write may be acknowledged.
-func noMajority(c *cluster, hc *http.Client, clients int, w *writeLog) {
+func noMajority(c *cluster, hc *http.Client, clients int, w *writeLog) error {
 	if _, err := c.waitLeader(10 * time.Second); err != nil {
-		log.Fatal(err)
+		return err
 	}
 	groups := [][]int{}
 	for id := 1; id <= c.n; id++ {
@@ -148,52 +169,72 @@ func noMajority(c *cluster, hc *http.Client, clients int, w *writeLog) {
 	if c.n > 3 {
 		groups = append([][]int{{1, 2}}, groups[2:]...)
 	}
-	c.partition(groups...)
+	if err := c.partition(groups...); err != nil {
+		return err
+	}
 	acked, failed := writeFor(c, hc, clients, 5*time.Second, "nomajority", w)
-	c.partition(c.all())
+	if err := c.partition(c.all()); err != nil {
+		return err
+	}
 	fmt.Printf("no majority: groups %v for 5s\n  %d writes acknowledged, %d rejected or timed out\n", groups, acked, failed)
+	if acked > 0 {
+		return fmt.Errorf("%d writes were acknowledged while no group held a majority", acked)
+	}
+	return nil
 }
 
 // verify reads back every write after the network heals: each acknowledged
 // write must be present; writes that failed may or may not be.
-func verify(c *cluster, hc *http.Client, w *writeLog) {
+func verify(c *cluster, hc *http.Client, w *writeLog) error {
 	if _, err := c.waitLeader(10 * time.Second); err != nil {
-		log.Fatal(err)
+		return err
 	}
 	cl := c.client(hc)
-	read := func(key string) string {
+	read := func(key string) (string, error) {
 		ctx, cancel := withTimeout(10 * time.Second)
 		defer cancel()
 		v, err := cl.Get(ctx, key)
 		if err != nil {
-			log.Fatalf("read %s: %v", key, err)
+			return "", fmt.Errorf("read %s: %w", key, err)
 		}
-		return v
+		return v, nil
 	}
 	lost := 0
 	for k, v := range w.acked {
-		if read(k) != v {
+		got, err := read(k)
+		if err != nil {
+			return err
+		}
+		if got != v {
 			lost++
 		}
 	}
 	applied := 0
 	for k, v := range w.unknown {
-		if read(k) == v {
+		got, err := read(k)
+		if err != nil {
+			return err
+		}
+		if got == v {
 			applied++
 		}
 	}
 	fmt.Printf("after healing: %d of %d acknowledged writes missing; %d of %d failed writes had taken effect\n",
 		lost, len(w.acked), applied, len(w.unknown))
+	if lost > 0 {
+		return fmt.Errorf("%d acknowledged writes were lost", lost)
+	}
+	return nil
 }
 
 // failover kills the leader process and measures how long until a write
 // succeeds again, then restarts the killed node.
-func failover(c *cluster, hc *http.Client, trials int) {
+func failover(c *cluster, hc *http.Client, trials int) error {
 	var times []time.Duration
 	for i := range trials {
 		leader, err := c.waitLeader(10 * time.Second)
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		time.Sleep(500 * time.Millisecond)
 		cl := c.client(hc)
@@ -203,15 +244,16 @@ func failover(c *cluster, hc *http.Client, trials int) {
 		err = cl.Put(ctx, "failover", fmt.Sprint(i))
 		cancel()
 		if err != nil {
-			log.Fatalf("trial %d: no write succeeded within 10s of killing leader %d", i, leader)
+			return fmt.Errorf("trial %d: no write succeeded within 10s of killing leader %d", i, leader)
 		}
 		times = append(times, time.Since(start))
 		if err := c.start(leader); err != nil {
-			log.Fatal(err)
+			return err
 		}
 		time.Sleep(time.Second)
 	}
 	slices.Sort(times)
-	fmt.Printf("leader failover over %d kills: time from kill to next acknowledged write p50 %s, p95 %s, max %s\n",
+	fmt.Printf("leader failover over %d process kills: time from kill to next acknowledged write p50 %s, p95 %s, max %s\n",
 		trials, ms(percentile(times, 0.50)), ms(percentile(times, 0.95)), ms(times[len(times)-1]))
+	return nil
 }

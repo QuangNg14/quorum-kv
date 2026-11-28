@@ -26,6 +26,7 @@ func runBench(args []string) {
 	}
 	defer c.close()
 	if _, err := c.waitLeader(10 * time.Second); err != nil {
+		c.close()
 		log.Fatal(err)
 	}
 	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: *clients}, Timeout: 2 * time.Second}

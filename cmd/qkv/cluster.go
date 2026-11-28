@@ -81,7 +81,8 @@ func (c *cluster) start(id int) error {
 	return nil
 }
 
-// kill terminates a node without warning, like a power loss for the process.
+// kill terminates a node's process without letting it shut down
+// (TerminateProcess on Windows, SIGKILL elsewhere).
 func (c *cluster) kill(id int) {
 	if p, ok := c.procs[id]; ok {
 		p.Process.Kill()
@@ -149,6 +150,9 @@ func (c *cluster) partition(groups ...[]int) error {
 			return err
 		}
 		resp.Body.Close()
+		if resp.StatusCode != http.StatusNoContent {
+			return fmt.Errorf("partition node %d: %s", id, resp.Status)
+		}
 	}
 	return nil
 }
