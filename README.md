@@ -19,10 +19,10 @@ check linearizability.
 
 ## What it guarantees
 
-Fault model: nodes crash and restart (crash-recovery); the network may drop,
-delay, reorder and duplicate messages and partition nodes; a crash may tear
-the last write to disk. Nodes are not malicious, and fsync is assumed to make
-data durable once it returns.
+Fault model: node processes crash and restart (crash-recovery); the network
+may drop, delay, reorder and duplicate messages and partition nodes; a crash
+may tear the last write to the log. Nodes are not malicious. Machine power
+loss is outside the tested model (see Durability below).
 
 Under that model:
 
@@ -30,12 +30,23 @@ Under that model:
   some point between request and response. Reads go through the log like
   writes.
 - **At-most-once retries.** Each client tags requests with a session ID and
-  sequence number and keeps one request outstanding. A retry of a request
-  that already took effect returns the original result instead of running
-  again. A failed or timed-out request has an unknown outcome; retrying it
-  with the same sequence number is safe.
+  sequence number and keeps one request outstanding. Only a retry of the
+  client's latest request returns that request's original result. A request
+  that arrives with an older sequence number, for example a timed-out
+  request still in flight, has no effect; the reply carries the latest
+  request's result and the client must ignore it. A failed or timed-out
+  request has an unknown outcome. `server.Client.Do` retries internally with
+  the same sequence number until its context expires, but every call to
+  `Do` takes a new sequence number, so calling `Do` again after a timeout is
+  a new operation, not a retry.
 - **Durability.** A write is acknowledged only after a majority of nodes
-  have fsynced it, so it survives the crash of any minority.
+  have fsynced it to their logs. What is tested is that acknowledged writes
+  survive process crashes of any minority, including crashes that tear the
+  last write. Surviving machine power loss also depends on directory
+  entries being durable. Outside Windows the code fsyncs the data
+  directory after creating the log and after renaming a new snapshot into
+  place. Go cannot fsync a directory on Windows, so there a power failure
+  soon after either step could undo it. Power loss was not tested.
 - **Availability.** The cluster makes progress while a majority of nodes are
   up and can reach each other. Without a majority it rejects or times out
   requests; it does not acknowledge them.
@@ -113,6 +124,9 @@ simulator:
 - crashes a node right after it handles a message with probability 0.2%,
   then restarts it within 5ms.
 
+The simulated disk keeps synced bytes and, on a crash, a random prefix of
+unsynced ones. It treats snapshot writes and renames as atomic and durable.
+
 After every event it checks Election Safety and Leader Completeness, and on
 every apply it checks State Machine Safety. It checks Log Matching every
 100ms and checks that snapshots taken at the same index are identical.
@@ -126,8 +140,20 @@ every 25 entries.
 | `TestLinearizableUnderFaults` | 500 histories, each with 5 clients on 3 keys: 5s with faults, 2s after healing | No linearizability violations in 500 tested histories: 220,335 operations (87,903 reads, 88,226 puts, 44,206 CAS), of which 4,936 timed out and are checked as unknown outcomes. Injected: 3,862 crashes, 3,325 partitions, 3,916 InstallSnapshots |
 
 A passing run means no violation was found in these schedules; it is not a
-proof. Timed-out operations stay in the history with an unknown result and
-may take effect at any time after their call, as Porcupine allows.
+proof.
+
+**Linearizability check (Porcupine).** Porcupine checks each key's history
+against a sequential model of a register with CAS. Timed-out operations
+stay in the history with an unknown result and may take effect at any time
+after their call. Porcupine sees operations, not session IDs or sequence
+numbers, so a timed-out write that takes effect after its client's later
+request would still look linearizable to it.
+
+**Session check.** The state machine itself prevents that case: it ignores
+any request whose sequence number is not newer than the last one it applied
+for that session. `TestMachineIgnoresStaleSequence` applies a client's
+request after its next one and checks that it has no effect, and
+`TestMachineAppliesRetryOnce` checks that a retry is applied once.
 
 **Checking the checks.** To confirm the harness detects real bugs, I
 injected one bug at a time and reran the tests:
@@ -187,7 +213,10 @@ A node that is not the leader answers `503` with the leader's ID.
 ## Measurements
 
 `qkv bench` and `qkv faults` start a cluster of real `qkv node` processes,
-each with its own data directory, and drive it over HTTP.
+each with its own data directory, and drive it over HTTP. `qkv faults` exits
+with an error if a partition cannot be applied, if any write is acknowledged
+while no group holds a majority, or if any acknowledged write is missing
+after healing.
 
 Conditions: one laptop (Intel Core Ultra 7 165H, 22 logical CPUs, 32 GB RAM,
 1 TB NVMe SSD, Windows 11 Enterprise, Go 1.27.4). Nodes and clients share
@@ -221,7 +250,7 @@ key with a 2-second deadline):
 | Leader and a minority of nodes cut off for 6s | 2 of 5 cut off (40%), leader included: 0 writes failed; longest pause in acknowledged writes 480ms, then the majority continued | 1 of 3 cut off (the leader): 0 writes failed; longest pause 210ms |
 | No group holds a majority, for 5s | 0 of 48 writes acknowledged; all rejected or timed out | 0 of 48 acknowledged |
 | After healing, read back every write | 0 of 35,535 acknowledged writes missing | 0 of 30,809 missing |
-| Kill -9 the leader process, 20 times, restarting it after each kill | Time to the next acknowledged write: p50 207ms, p95 387ms, max 1.0s | p50 255ms, p95 583ms, max 1.2s |
+| Kill the leader process without shutdown (TerminateProcess), 20 times, restarting it after each kill | Time to the next acknowledged write: p50 207ms, p95 387ms, max 1.0s | p50 255ms, p95 583ms, max 1.2s |
 
 The election timeout is randomized between 150 and 300ms, which dominates
 failover time.
@@ -250,11 +279,12 @@ go build -o qkv ./cmd/qkv
 - **Corruption looks like a torn write.** A checksum failure in the log is
   treated as a torn tail write, so corruption of already-synced data is not
   told apart from a crash.
-- **Directory sync on Windows.** Go cannot fsync a directory on Windows, so
-  there a snapshot rename is atomic but may not be durable until NTFS flushes
-  its metadata. Other systems fsync the directory.
+- **No power-loss testing.** Every crash tested was a process crash.
+  Go cannot fsync a directory on Windows, so there a newly created log or a
+  renamed snapshot may not survive a power failure until NTFS flushes its
+  metadata. Other systems fsync the directory.
 - **Simulated disk crashes** lose a suffix of unsynced bytes. They do not
-  reorder or corrupt sectors.
+  reorder or corrupt sectors, and they treat renames as durable.
 - **Simulated partitions in `qkv faults`** are injected by the node's
   transport, which drops traffic to and from blocked peers through an
   unauthenticated admin endpoint, not by the operating system.
