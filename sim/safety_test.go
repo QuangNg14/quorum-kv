@@ -92,7 +92,7 @@ func add(t *Stats, s Stats) {
 	t.Dropped += s.Dropped
 	t.Duplicated += s.Duplicated
 	t.Crashes += s.Crashes
-	t.PowerLosses += s.PowerLosses
+	t.CrashesDuringSync += s.CrashesDuringSync
 	t.Restarts += s.Restarts
 	t.Partitions += s.Partitions
 	t.LeaderChanges += s.LeaderChanges

@@ -21,11 +21,11 @@ const (
 )
 
 type Stats struct {
-	Delivered, Dropped, Duplicated int
-	Crashes, PowerLosses, Restarts int
-	Partitions, LeaderChanges      int
-	Proposed, Applied              int
-	SnapshotsSent                  int
+	Delivered, Dropped, Duplicated       int
+	Crashes, CrashesDuringSync, Restarts int
+	Partitions, LeaderChanges            int
+	Proposed, Applied                    int
+	SnapshotsSent                        int
 }
 
 type Cluster struct {
@@ -195,8 +195,8 @@ func (c *Cluster) crash(nd *node) {
 // checked against every other node's.
 func (c *Cluster) flush(nd *node) {
 	rd, err := nd.r.Flush()
-	if errors.Is(err, raft.ErrPowerLoss) {
-		c.Stats.PowerLosses++
+	if errors.Is(err, raft.ErrCrashDuringSync) {
+		c.Stats.CrashesDuringSync++
 		c.crash(nd)
 		return
 	}

@@ -89,9 +89,9 @@ func (d *OSDisk) WriteFile(name string, data []byte) error {
 	return d.syncDir()
 }
 
-// syncDir makes a rename durable. Go cannot fsync a directory on Windows, so
-// there the rename is atomic but may reach disk only when NTFS flushes its
-// metadata.
+// syncDir makes a newly created or renamed file's directory entry durable.
+// Go cannot fsync a directory on Windows, so there a power failure soon
+// after creating the log or replacing the snapshot could undo that change.
 func (d *OSDisk) syncDir() error {
 	if runtime.GOOS == "windows" {
 		return nil
@@ -115,7 +115,16 @@ func (d *OSDisk) open(name string) (*os.File, error) {
 	if f, ok := d.files[name]; ok {
 		return f, nil
 	}
-	f, err := os.OpenFile(filepath.Join(d.dir, name), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o644)
+	path := filepath.Join(d.dir, name)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE|os.O_EXCL, 0o644)
+	switch {
+	case errors.Is(err, fs.ErrExist):
+		f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	case err == nil:
+		if err = d.syncDir(); err != nil {
+			f.Close()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -130,14 +139,16 @@ func (d *OSDisk) close(name string) {
 	}
 }
 
-// ErrPowerLoss is returned by a MemDisk sync that was set to fail.
-var ErrPowerLoss = errors.New("simulated power loss during fsync")
+// ErrCrashDuringSync is returned by a MemDisk sync that was set to fail.
+var ErrCrashDuringSync = errors.New("simulated crash during fsync")
 
 // MemDisk is an in-memory Disk for deterministic simulation. Crash discards
 // a random part of each file's unsynced tail, which can leave a torn record.
+// WriteFile is atomic and durable at once, so MemDisk assumes renames and
+// directory entries survive a crash.
 type MemDisk struct {
 	files map[string]*memFile
-	// FailSync makes the next Sync fail with ErrPowerLoss without syncing.
+	// FailSync makes the next Sync fail with ErrCrashDuringSync without syncing.
 	FailSync bool
 }
 
@@ -165,7 +176,7 @@ func (d *MemDisk) Append(name string, data []byte) error {
 func (d *MemDisk) Sync(name string) error {
 	if d.FailSync {
 		d.FailSync = false
-		return ErrPowerLoss
+		return ErrCrashDuringSync
 	}
 	f := d.file(name)
 	f.synced = len(f.data)
