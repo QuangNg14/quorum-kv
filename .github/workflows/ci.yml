@@ -1,0 +1,48 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version-file: go.mod}
+      - name: Format, vet and lint
+        run: |
+          test -z "$(gofmt -l . | tee /dev/stderr)"
+          go vet ./...
+          go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Known vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Tests, fault simulation and linearizability checks under the race detector
+        run: go test -race ./...
+      - name: Real processes with partitions and kills
+        run: |
+          go build ./cmd/qkv
+          ./qkv faults -nodes 3 -trials 5
+
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t quorum-kv .
+      - name: Three-container failover
+        run: ./scripts/smoke.sh
+      - name: Alert rules
+        run: docker run --rm --entrypoint promtool -v "$PWD/deploy:/d:ro" prom/prometheus:v3.17.0 check rules /d/alerts.yml
+      - name: Kubernetes failover
+        run: |
+          kind create cluster --wait 90s
+          kind load docker-image quorum-kv
+          ./scripts/k8s-smoke.sh

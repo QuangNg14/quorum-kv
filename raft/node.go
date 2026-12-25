@@ -18,19 +18,23 @@ import (
 type State int
 
 const (
-	Follower State = iota
+	Follower     State = iota
+	PreCandidate       // asking whether an election could succeed, before starting one
 	Candidate
 	Leader
 )
 
 func (s State) String() string {
-	return [...]string{"follower", "candidate", "leader"}[s]
+	return [...]string{"follower", "pre-candidate", "candidate", "leader"}[s]
 }
 
 type Config struct {
-	ID    int   // non-zero
-	Peers []int // IDs of all members, including ID
-	// A follower or candidate starts an election after a randomized
+	ID int // non-zero
+	// Members is the cluster's first membership, the same on every server. It
+	// applies until the log or snapshot holds one. A server that joins a
+	// running cluster leaves it empty and learns the membership from the log.
+	Members []Member
+	// A follower or candidate asks for an election after a randomized
 	// timeout in [ElectionTicks, 2*ElectionTicks) ticks.
 	ElectionTicks  int
 	HeartbeatTicks int
@@ -46,6 +50,10 @@ type Ready struct {
 	// Snapshot, if set, replaces the state machine before Entries are applied.
 	Snapshot *Snapshot
 	Entries  []Entry // newly committed entries, to be applied in order
+	// ReadRound is the highest round that proved this node still led when the
+	// round began. Reads that ReadIndex assigned to it, or to an earlier one,
+	// may be answered once their index is applied.
+	ReadRound uint64
 }
 
 type Node struct {
@@ -65,14 +73,29 @@ type Node struct {
 	commit   uint64
 	applied  uint64
 
+	config      Membership // the latest in log, or else in snapshot, or else cfg.Members
+	configIndex uint64
+
+	clock     int // ticks since the node started
 	elapsed   int // ticks since the election timer was reset
 	timeout   int
 	heartbeat int
 
-	votes  map[int]bool   // candidate: votes granted this term
-	next   map[int]uint64 // leader: next index to send to each peer
-	match  map[int]uint64 // leader: highest index known replicated on each peer
-	active map[int]bool   // leader: peers heard from in the current check-quorum window
+	votes map[int]bool // candidate or pre-candidate: votes granted this round
+
+	// Leader only.
+	next      map[int]uint64 // next index to send to each peer
+	match     map[int]uint64 // highest index known replicated on each peer
+	acked     map[int]uint64 // latest read round each peer has answered
+	active    map[int]bool   // peers heard from in the current check-quorum window
+	wasActive map[int]bool   // and in the one before it
+	snapSent  map[int]int    // clock when each peer was last sent a snapshot
+	termStart uint64         // index of the first entry of this term
+	joining   *Member        // server being brought up to date before it may vote
+	joinIdle  int            // ticks since joining last stored something new
+
+	readRound  uint64 // never reused, so answers to an old round cannot confirm a new one
+	readQueued bool   // readRound has not been sent to every peer yet
 
 	msgs []Message
 }
@@ -83,6 +106,7 @@ func New(cfg Config, st *Storage) *Node {
 	n := &Node{cfg: cfg, st: st, term: hs.Term, votedFor: hs.Vote, snapshot: snap}
 	n.log = append([]Entry{{Index: snap.Index, Term: snap.Term}}, entries...)
 	n.commit, n.applied, n.restore = snap.Index, snap.Index, snap.Index > 0
+	n.config, n.configIndex = n.configAt(n.lastIndex())
 	n.becomeFollower(n.term, 0)
 	return n
 }
@@ -93,6 +117,19 @@ func (n *Node) State() State      { return n.state }
 func (n *Node) Leader() int       { return n.leader }
 func (n *Node) Commit() uint64    { return n.commit }
 func (n *Node) LastIndex() uint64 { return n.lastIndex() }
+
+// Lag returns how many log entries each follower is missing as far as this
+// leader knows, or nil if this node does not lead.
+func (n *Node) Lag() map[int]uint64 {
+	if n.state != Leader {
+		return nil
+	}
+	lag := map[int]uint64{}
+	for _, p := range n.followers() {
+		lag[p] = n.lastIndex() - n.match[p]
+	}
+	return lag
+}
 
 // SnapshotIndex returns the index of the last entry covered by the snapshot.
 func (n *Node) SnapshotIndex() uint64 { return n.firstIndex() }
@@ -108,15 +145,20 @@ func (n *Node) TermAt(i uint64) (uint64, bool) {
 
 // Tick advances the node's logical clock by one tick.
 func (n *Node) Tick() {
+	n.clock++
 	n.elapsed++
 	if n.state != Leader {
 		if n.elapsed >= n.timeout {
-			n.campaign()
+			if n.electable() {
+				n.preCampaign()
+			} else {
+				n.becomeFollower(n.term, 0)
+			}
 			return
 		}
 		// RPCs are retried when no response arrives (§5.1), so a lost vote
 		// request does not cost a whole election timeout.
-		if n.state == Candidate {
+		if n.state != Follower {
 			n.heartbeat++
 			if n.heartbeat >= n.cfg.HeartbeatTicks {
 				n.heartbeat = 0
@@ -128,19 +170,22 @@ func (n *Node) Tick() {
 	n.heartbeat++
 	if n.heartbeat >= n.cfg.HeartbeatTicks {
 		n.heartbeat = 0
-		for _, p := range n.peers() {
-			n.sendAppend(p)
+		n.broadcast()
+	}
+	if n.joining != nil {
+		if n.joinIdle++; n.joinIdle > joinPatience*n.cfg.ElectionTicks {
+			n.joining = nil
 		}
 	}
 	// A leader that has not heard from a majority for an election timeout
 	// steps down, so its clients find out that it can no longer commit.
 	if n.elapsed >= n.cfg.ElectionTicks {
 		n.elapsed = 0
-		if len(n.active) < n.quorum() {
+		if !n.config.majority(func(id int) bool { return n.active[id] }) {
 			n.becomeFollower(n.term, 0)
 			return
 		}
-		n.active = map[int]bool{n.cfg.ID: true}
+		n.wasActive, n.active = n.active, map[int]bool{n.cfg.ID: true}
 	}
 }
 
@@ -150,11 +195,37 @@ func (n *Node) Propose(data []byte) (index, term uint64, ok bool) {
 	if n.state != Leader {
 		return 0, 0, false
 	}
-	e := Entry{Index: n.lastIndex() + 1, Term: n.term, Data: data}
+	index = n.propose(Entry{Data: data})
+	return index, n.term, true
+}
+
+func (n *Node) propose(e Entry) uint64 {
+	e.Index, e.Term = n.lastIndex()+1, n.term
 	n.append(e)
 	n.match[n.cfg.ID] = e.Index
 	n.maybeCommit()
-	return e.Index, e.Term, true
+	return e.Index
+}
+
+// ReadIndex starts a linearizable read that writes nothing to the log (§6.4).
+// The read may be answered from the state machine once Ready reports the
+// returned round or a later one, and index has been applied.
+//
+// The round proves that no newer leader existed when the read arrived: a
+// majority answers it in this term, and electing another leader needs one of
+// them. The index covers every write acknowledged before the read arrived.
+// A new leader may not know how far its predecessor committed, but its own
+// first entry comes after all of that.
+func (n *Node) ReadIndex() (round, index uint64, ok bool) {
+	if n.state != Leader {
+		return 0, 0, false
+	}
+	if !n.readQueued { // reads that arrive before the next Ready share a round
+		n.readRound++
+		n.acked[n.cfg.ID] = n.readRound
+		n.readQueued = true
+	}
+	return n.readRound, max(n.commit, n.termStart), true
 }
 
 // Step processes a message received from a peer.
@@ -167,6 +238,10 @@ func (n *Node) Step(m Message) {
 		n.becomeFollower(m.Term, leader)
 	}
 	switch m.Type {
+	case MsgPreVote:
+		n.handlePreVote(m)
+	case MsgPreVoteResp:
+		n.handlePreVoteResp(m)
 	case MsgVote:
 		n.handleVote(m)
 	case MsgVoteResp:
@@ -189,7 +264,8 @@ func (n *Node) Compact(index uint64, data []byte) {
 	if index > n.applied {
 		panic(fmt.Sprintf("raft: compacting to %d beyond applied index %d", index, n.applied))
 	}
-	n.snapshot = Snapshot{Index: index, Term: n.termAt(index), Data: data}
+	config, _ := n.configAt(index)
+	n.snapshot = Snapshot{Index: index, Term: n.termAt(index), Config: config, Data: data}
 	n.log = append([]Entry{{Index: index, Term: n.snapshot.Term}}, n.log[index-n.firstIndex()+1:]...)
 	n.st.SaveSnapshot(n.snapshot, n.hardState(), n.log[1:])
 }
@@ -199,17 +275,21 @@ func (n *Node) Compact(index uint64, data []byte) {
 // the node must not be used again.
 func (n *Node) Ready() (Ready, error) {
 	if n.state == Leader {
-		for _, p := range n.peers() {
-			if n.next[p] <= n.lastIndex() {
+		for _, p := range n.followers() {
+			if n.next[p] <= n.lastIndex() || n.readQueued {
 				n.sendAppend(p)
 			}
 		}
 	}
+	n.readQueued = false
 	if err := n.st.Sync(); err != nil {
 		return Ready{}, err
 	}
 	rd := Ready{Messages: n.msgs}
 	n.msgs = nil
+	if n.state == Leader {
+		rd.ReadRound = n.config.reached(n.acked)
+	}
 	if n.restore {
 		s := n.snapshot
 		rd.Snapshot = &s
@@ -223,6 +303,24 @@ func (n *Node) Ready() (Ready, error) {
 	return rd, nil
 }
 
+// preCampaign asks the other nodes whether they would vote for this one, and
+// starts an election only if a majority would. A node that cannot hear a
+// healthy leader would otherwise keep raising its term, and each higher term
+// deposes that leader (Ongaro's dissertation, §9.6). Pre-votes change no
+// durable state, so they cannot affect safety.
+func (n *Node) preCampaign() {
+	n.state = PreCandidate
+	n.leader = 0
+	n.resetElectionTimer()
+	n.heartbeat = 0
+	n.votes = map[int]bool{n.cfg.ID: true}
+	if n.elected() {
+		n.campaign()
+		return
+	}
+	n.requestVotes()
+}
+
 func (n *Node) campaign() {
 	n.state = Candidate
 	n.term++
@@ -232,17 +330,23 @@ func (n *Node) campaign() {
 	n.resetElectionTimer()
 	n.heartbeat = 0
 	n.votes = map[int]bool{n.cfg.ID: true}
-	if len(n.votes) >= n.quorum() {
+	if n.elected() {
 		n.becomeLeader()
 		return
 	}
 	n.requestVotes()
 }
 
+func (n *Node) elected() bool { return n.config.majority(func(id int) bool { return n.votes[id] }) }
+
 func (n *Node) requestVotes() {
-	for _, p := range n.peers() {
+	kind := MsgVote
+	if n.state == PreCandidate {
+		kind = MsgPreVote
+	}
+	for _, p := range n.others() {
 		if !n.votes[p] {
-			n.send(Message{Type: MsgVote, To: p, LastIndex: n.lastIndex(), LastTerm: n.lastTerm()})
+			n.send(Message{Type: kind, To: p, LastIndex: n.lastIndex(), LastTerm: n.lastTerm()})
 		}
 	}
 }
@@ -255,6 +359,7 @@ func (n *Node) becomeFollower(term uint64, leader int) {
 	}
 	n.state = Follower
 	n.leader = leader
+	n.joining = nil
 	n.resetElectionTimer()
 }
 
@@ -264,19 +369,49 @@ func (n *Node) becomeLeader() {
 	n.heartbeat = 0
 	n.elapsed = 0
 	n.active = map[int]bool{n.cfg.ID: true}
+	n.wasActive = nil
 	n.next = map[int]uint64{}
 	n.match = map[int]uint64{}
-	for _, p := range n.cfg.Peers {
-		n.next[p] = n.lastIndex() + 1
+	n.acked = map[int]uint64{n.cfg.ID: n.readRound}
+	n.snapSent = map[int]int{}
+	for _, m := range n.config.Members {
+		n.track(m.ID)
 	}
+	n.termStart = n.lastIndex() + 1
 	// A leader may only count replicas for entries of its own term (§5.4.2),
-	// so it appends a no-op to commit whatever earlier entries it holds.
-	n.Propose(nil)
+	// so it needs an entry of its own to commit whatever earlier entries it
+	// holds. Using the membership for it also puts the first one, which came
+	// from the command line, into the log, where a joining server finds it.
+	config := n.config
+	n.propose(Entry{Config: &config})
+}
+
+// upToDate reports whether the sender's log is at least as complete as this
+// node's (§5.4.1).
+func (n *Node) upToDate(m Message) bool {
+	return m.LastTerm > n.lastTerm() || m.LastTerm == n.lastTerm() && m.LastIndex >= n.lastIndex()
+}
+
+// handlePreVote refuses while this node leads or has heard from a leader
+// within an election timeout. The answer carries this node's term, so a
+// sender with an older one catches up.
+func (n *Node) handlePreVote(m Message) {
+	noLeader := n.leader == 0 || n.state != Leader && n.elapsed >= n.cfg.ElectionTicks
+	n.send(Message{Type: MsgPreVoteResp, To: m.From, Success: m.Term == n.term && noLeader && n.upToDate(m)})
+}
+
+func (n *Node) handlePreVoteResp(m Message) {
+	if n.state != PreCandidate || m.Term != n.term || !m.Success {
+		return
+	}
+	n.votes[m.From] = true
+	if n.elected() {
+		n.campaign()
+	}
 }
 
 func (n *Node) handleVote(m Message) {
-	upToDate := m.LastTerm > n.lastTerm() || m.LastTerm == n.lastTerm() && m.LastIndex >= n.lastIndex()
-	grant := m.Term == n.term && (n.votedFor == 0 || n.votedFor == m.From) && upToDate
+	grant := m.Term == n.term && (n.votedFor == 0 || n.votedFor == m.From) && n.upToDate(m)
 	if grant && n.votedFor != m.From {
 		n.votedFor = m.From
 		n.st.SetHardState(n.hardState())
@@ -292,7 +427,7 @@ func (n *Node) handleVoteResp(m Message) {
 		return
 	}
 	n.votes[m.From] = true
-	if len(n.votes) >= n.quorum() {
+	if n.elected() {
 		n.becomeLeader()
 	}
 }
@@ -303,6 +438,7 @@ func (n *Node) handleAppend(m Message) {
 		return
 	}
 	n.becomeFollower(m.Term, m.From)
+	reply := Message{Type: MsgAppResp, To: m.From, Round: m.Round}
 
 	prev, prevTerm, entries := m.PrevIndex, m.PrevTerm, m.Entries
 	if prev < n.firstIndex() {
@@ -312,7 +448,8 @@ func (n *Node) handleAppend(m Message) {
 		prev, prevTerm = n.firstIndex(), n.log[0].Term
 	}
 	if prev > n.lastIndex() {
-		n.send(Message{Type: MsgAppResp, To: m.From, Match: n.lastIndex() + 1})
+		reply.Match = n.lastIndex() + 1
+		n.send(reply)
 		return
 	}
 	if t := n.termAt(prev); t != prevTerm {
@@ -321,7 +458,8 @@ func (n *Node) handleAppend(m Message) {
 		for hint > n.firstIndex()+1 && n.termAt(hint-1) == t {
 			hint--
 		}
-		n.send(Message{Type: MsgAppResp, To: m.From, Match: hint})
+		reply.Match = hint
+		n.send(reply)
 		return
 	}
 	// Only truncate on a real conflict: a delayed message may carry a prefix
@@ -340,7 +478,8 @@ func (n *Node) handleAppend(m Message) {
 	if c := min(m.Commit, last); c > n.commit {
 		n.commit = c
 	}
-	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Match: last})
+	reply.Success, reply.Match = true, last
+	n.send(reply)
 }
 
 func (n *Node) handleSnapshot(m Message) {
@@ -361,24 +500,42 @@ func (n *Node) handleSnapshot(m Message) {
 		n.snapshot = s
 		n.commit = s.Index
 		n.restore = true
+		n.config, n.configIndex = n.configAt(n.lastIndex())
 		n.st.SaveSnapshot(s, n.hardState(), n.log[1:])
 	}
-	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Match: s.Index})
+	n.send(Message{Type: MsgAppResp, To: m.From, Success: true, Match: s.Index, Round: m.Round})
 }
 
 func (n *Node) handleAppendResp(m Message) {
-	if n.state != Leader || m.Term != n.term {
+	if n.state != Leader || m.Term != n.term || !slices.Contains(n.followers(), m.From) {
+		return
+	}
+	// No follower can hold more than the leader of its term. A node of another
+	// cluster with the same IDs can, and must not count towards a majority.
+	if m.Success && m.Match > n.lastIndex() {
 		return
 	}
 	n.active[m.From] = true
+	n.acked[m.From] = max(n.acked[m.From], m.Round)
 	if !m.Success {
-		n.next[m.From] = max(n.match[m.From]+1, min(n.next[m.From], m.Match))
+		next := max(n.match[m.From]+1, min(n.next[m.From], m.Match))
+		if sent, ok := n.snapSent[m.From]; ok && next <= n.firstIndex() && n.clock-sent < snapshotRetry*n.cfg.ElectionTicks {
+			return // the snapshot it needs is probably still on its way
+		}
+		n.next[m.From] = next
 		n.sendAppend(m.From)
 		return
 	}
 	if m.Match > n.match[m.From] {
 		n.match[m.From] = m.Match
+		if n.joining != nil && n.joining.ID == m.From {
+			n.joinIdle = 0
+			n.admit()
+		}
 		n.maybeCommit()
+		if n.state != Leader { // it removed itself, and that just committed
+			return
+		}
 	}
 	if n.next[m.From] <= m.Match {
 		n.next[m.From] = m.Match + 1
@@ -395,8 +552,9 @@ func (n *Node) handleAppendResp(m Message) {
 func (n *Node) sendAppend(p int) {
 	next := n.next[p]
 	if next <= n.firstIndex() {
-		n.send(Message{Type: MsgSnap, To: p, Snapshot: n.snapshot})
+		n.send(Message{Type: MsgSnap, To: p, Snapshot: n.snapshot, Round: n.readRound})
 		n.next[p] = n.snapshot.Index + 1
+		n.snapSent[p] = n.clock
 		return
 	}
 	end := min(n.lastIndex()+1, next+maxEntriesPerMsg)
@@ -407,6 +565,7 @@ func (n *Node) sendAppend(p int) {
 		PrevTerm:  n.termAt(next - 1),
 		Entries:   slices.Clone(n.log[next-n.firstIndex() : end-n.firstIndex()]),
 		Commit:    n.commit,
+		Round:     n.readRound,
 	})
 	n.next[p] = end
 }
@@ -414,20 +573,31 @@ func (n *Node) sendAppend(p int) {
 // maybeCommit advances commit to the highest index stored on a majority,
 // provided that entry is from the current term (§5.4.2, Figure 8).
 func (n *Node) maybeCommit() {
-	matched := make([]uint64, 0, len(n.cfg.Peers))
-	for _, p := range n.cfg.Peers {
-		matched = append(matched, n.match[p])
+	c := n.config.reached(n.match)
+	if c <= n.commit || n.termAt(c) != n.term {
+		return
 	}
-	slices.Sort(matched)
-	c := matched[len(matched)-n.quorum()]
-	if c > n.commit && n.termAt(c) == n.term {
-		n.commit = c
+	n.commit = c
+	if n.configIndex <= n.commit && !n.config.Has(n.cfg.ID) {
+		n.broadcast() // tell the others that this node's removal committed
+		n.becomeFollower(n.term, 0)
+	}
+}
+
+func (n *Node) broadcast() {
+	for _, p := range n.followers() {
+		n.sendAppend(p)
 	}
 }
 
 func (n *Node) append(entries ...Entry) {
 	n.log = append(n.log, entries...)
 	n.st.Append(entries)
+	for _, e := range entries {
+		if e.Config != nil {
+			n.setConfig(*e.Config, e.Index)
+		}
+	}
 }
 
 func (n *Node) truncate(from uint64) {
@@ -436,6 +606,7 @@ func (n *Node) truncate(from uint64) {
 	}
 	n.log = n.log[:from-n.firstIndex()]
 	n.st.TruncateFrom(from)
+	n.config, n.configIndex = n.configAt(n.lastIndex())
 }
 
 func (n *Node) send(m Message) {
@@ -449,18 +620,28 @@ func (n *Node) resetElectionTimer() {
 	n.timeout = n.cfg.ElectionTicks + n.cfg.Rand.IntN(n.cfg.ElectionTicks)
 }
 
-func (n *Node) peers() []int {
-	ps := make([]int, 0, len(n.cfg.Peers)-1)
-	for _, p := range n.cfg.Peers {
-		if p != n.cfg.ID {
-			ps = append(ps, p)
+// others returns the members except this node.
+func (n *Node) others() []int {
+	ids := make([]int, 0, len(n.config.Members)+1)
+	for _, m := range n.config.Members {
+		if m.ID != n.cfg.ID {
+			ids = append(ids, m.ID)
 		}
 	}
-	return ps
+	return ids
+}
+
+// followers returns everyone the leader replicates to: the other members and
+// a server that is joining.
+func (n *Node) followers() []int {
+	ids := n.others()
+	if n.joining != nil {
+		ids = append(ids, n.joining.ID)
+	}
+	return ids
 }
 
 func (n *Node) hardState() HardState   { return HardState{Term: n.term, Vote: n.votedFor} }
-func (n *Node) quorum() int            { return len(n.cfg.Peers)/2 + 1 }
 func (n *Node) firstIndex() uint64     { return n.log[0].Index }
 func (n *Node) lastIndex() uint64      { return n.log[len(n.log)-1].Index }
 func (n *Node) lastTerm() uint64       { return n.log[len(n.log)-1].Term }

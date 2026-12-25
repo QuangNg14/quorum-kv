@@ -1,7 +1,9 @@
 package raft
 
 import (
+	"errors"
 	"math/rand/v2"
+	"slices"
 	"testing"
 )
 
@@ -18,10 +20,10 @@ func TestStorageRecoversState(t *testing.T) {
 	d := NewMemDisk()
 	st := openStorage(t, d)
 	st.SetHardState(HardState{Term: 1, Vote: 2})
-	st.Append([]Entry{{1, 1, []byte("a")}, {2, 1, []byte("b")}, {3, 1, []byte("c")}})
+	st.Append([]Entry{{Index: 1, Term: 1, Data: []byte("a")}, {Index: 2, Term: 1, Data: []byte("b")}, {Index: 3, Term: 1, Data: []byte("c")}})
 	st.TruncateFrom(2)
 	st.SetHardState(HardState{Term: 2, Vote: 0})
-	st.Append([]Entry{{2, 2, []byte("d")}})
+	st.Append([]Entry{{Index: 2, Term: 2, Data: []byte("d")}})
 	if err := st.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -36,15 +38,15 @@ func TestStorageRecoversState(t *testing.T) {
 }
 
 // TestStorageDiscardsTornTail cuts the log at every byte offset inside its
-// last record and corrupts every byte of it, checking that recovery keeps
-// exactly the earlier records and that new appends follow them.
+// last batch and corrupts every byte of it, checking that recovery keeps
+// exactly the earlier entries and that new appends follow them.
 func TestStorageDiscardsTornTail(t *testing.T) {
 	d := NewMemDisk()
 	st := openStorage(t, d)
-	st.Append([]Entry{{1, 1, []byte("first")}})
+	st.Append([]Entry{{Index: 1, Term: 1, Data: []byte("first")}})
 	st.Sync()
 	good := len(d.files[walFile].data)
-	st.Append([]Entry{{2, 1, []byte("second")}})
+	st.Append([]Entry{{Index: 2, Term: 1, Data: []byte("second")}})
 	st.Sync()
 	full := d.files[walFile].data
 
@@ -56,10 +58,10 @@ func TestStorageDiscardsTornTail(t *testing.T) {
 		if _, _, entries := st.State(); len(entries) != 1 {
 			t.Fatalf("%s: recovered %d entries, want 1", name, len(entries))
 		}
-		if len(d.files[walFile].data) != good {
+		if len(d.files[walFile].data) > good+17 { // what may be left is the batch's own recSynced
 			t.Fatalf("%s: log not truncated to the last good record", name)
 		}
-		st.Append([]Entry{{2, 2, []byte("again")}})
+		st.Append([]Entry{{Index: 2, Term: 2, Data: []byte("again")}})
 		st.Sync()
 		if _, _, entries := openStorage(t, d).State(); len(entries) != 2 || entries[1].Term != 2 {
 			t.Fatalf("%s: append after recovery lost: %+v", name, entries)
@@ -69,9 +71,52 @@ func TestStorageDiscardsTornTail(t *testing.T) {
 		check("cut", full[:cut])
 	}
 	for i := good; i < len(full); i++ {
-		wal := append([]byte(nil), full...)
+		wal := slices.Clone(full)
 		wal[i] ^= 0xff
 		check("corrupt", wal)
+	}
+}
+
+// TestStorageReportsLostData damages every byte that was durable before the
+// last batch was written, and checks that the node refuses to start instead
+// of quietly coming back without entries it may have acknowledged.
+func TestStorageReportsLostData(t *testing.T) {
+	d := NewMemDisk()
+	st := openStorage(t, d)
+	st.SetHardState(HardState{Term: 1, Vote: 2})
+	st.Append([]Entry{{Index: 1, Term: 1, Data: []byte("first")}})
+	st.Sync()
+	st.Append([]Entry{{Index: 2, Term: 1, Config: &Membership{Members: []Member{{ID: 1, Addr: "a"}}}}})
+	st.Sync()
+	durable := len(d.files[walFile].data)
+	st.Append([]Entry{{Index: 3, Term: 1, Data: []byte("last")}})
+	st.Sync()
+	full := d.files[walFile].data
+	for i := range durable {
+		for _, mask := range []byte{0x01, 0x80, 0xff} {
+			wal := slices.Clone(full)
+			wal[i] ^= mask
+			d := NewMemDisk()
+			d.Append(walFile, wal)
+			d.Sync(walFile)
+			if _, err := OpenStorage(d); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("byte %d xor %#x: %v, want ErrCorrupt", i, mask, err)
+			}
+			if !slices.Equal(d.files[walFile].data, wal) {
+				t.Fatalf("byte %d xor %#x: the damaged log was changed", i, mask)
+			}
+		}
+	}
+
+	snap := encodeSnapshot(Snapshot{Index: 3, Term: 1, Config: Membership{Members: []Member{{ID: 1}}}, Data: []byte("state")})
+	for i := range snap {
+		bad := slices.Clone(snap)
+		bad[i] ^= 0x01
+		d := NewMemDisk()
+		d.WriteFile(snapFile, bad)
+		if _, err := OpenStorage(d); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("snapshot byte %d: %v, want ErrCorrupt", i, err)
+		}
 	}
 }
 
@@ -94,7 +139,7 @@ func TestMemDiskCrashKeepsSyncedData(t *testing.T) {
 // TestStorageCrashBetweenSnapshotAndLogRewrite recovers from a crash after
 // SaveSnapshot wrote the snapshot but before it rewrote the log.
 func TestStorageCrashBetweenSnapshotAndLogRewrite(t *testing.T) {
-	log := []Entry{{1, 1, nil}, {2, 1, nil}, {3, 2, nil}, {4, 2, nil}}
+	log := []Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}, {Index: 3, Term: 2}, {Index: 4, Term: 2}}
 	tests := []struct {
 		snap Snapshot
 		want int // entries kept after the snapshot

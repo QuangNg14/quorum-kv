@@ -1,7 +1,7 @@
 // Package sim runs a Raft cluster in a deterministic, single-threaded
 // simulation. Virtual time, network delays, message loss, duplication,
-// partitions, crashes and torn writes all come from one seeded random source,
-// so a failing seed replays exactly.
+// partitions, crashes, torn writes and membership changes all come from one
+// seeded random source, so a failing seed replays exactly.
 package sim
 
 import (
@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 
 	"github.com/QuangNg14/quorum-kv/kv"
 	"github.com/QuangNg14/quorum-kv/raft"
@@ -26,9 +27,23 @@ type Stats struct {
 	Partitions, LeaderChanges            int
 	Proposed, Applied                    int
 	SnapshotsSent                        int
+	MembersAdded, MembersRemoved         int
+	SessionsExpired                      int
 }
 
+type Options struct {
+	Nodes         int    // members the cluster starts with
+	SnapshotEvery uint64 // entries between log compactions; 0 means never
+	MaxSessions   int
+	// Churn adds and removes servers while faults are on, up to extraNodes.
+	Churn bool
+}
+
+// extraNodes is how many servers Churn may add over a run.
+const extraNodes = 12
+
 type Cluster struct {
+	Options
 	rng   *rand.Rand
 	now   int64 // virtual milliseconds
 	seq   uint64
@@ -42,11 +57,10 @@ type Cluster struct {
 	// Err is the first invariant violation found.
 	Err error
 
-	snapshotEvery uint64
-	leaders       map[uint64]int        // term -> leader, for Election Safety
-	committed     map[uint64]raft.Entry // index -> entry applied by any node
-	lastIndex     uint64                // highest index in committed
-	snapshots     map[uint64]string     // index -> state machine snapshot at that index
+	leaders   map[uint64]int           // term -> leader, for Election Safety
+	committed map[uint64]raft.Entry    // index -> entry applied by any node
+	lastIndex uint64                   // highest index in committed
+	snapshots map[uint64]raft.Snapshot // index -> snapshot at that index
 
 	clients        []*client
 	history        []Record
@@ -60,28 +74,107 @@ type node struct {
 	r       *kv.Replica
 	inc     int // incarnation, so a crashed node's pending ticks are ignored
 	applied uint64
+	joined  bool // has been a member, if it is not one of the first
+	off     bool // removed from the cluster and switched off for good
 }
 
-// New starts a cluster of n nodes whose replicas compact their logs every
-// snapshotEvery entries, or never if it is 0.
-func New(seed uint64, n int, snapshotEvery uint64) *Cluster {
+func New(seed uint64, o Options) *Cluster {
 	c := &Cluster{
-		rng:           rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
-		group:         make([]int, n),
-		snapshotEvery: snapshotEvery,
-		leaders:       map[uint64]int{},
-		committed:     map[uint64]raft.Entry{},
-		snapshots:     map[uint64]string{},
+		Options:   o,
+		rng:       rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15)),
+		leaders:   map[uint64]int{},
+		committed: map[uint64]raft.Entry{},
+		snapshots: map[uint64]raft.Snapshot{},
 	}
-	for i := range n {
-		c.nodes = append(c.nodes, &node{id: i + 1, disk: raft.NewMemDisk()})
+	for range o.Nodes {
+		c.addNode()
 	}
 	for _, nd := range c.nodes {
 		c.start(nd)
 	}
 	c.after(c.rng.Int64N(300), c.nemesis)
 	c.after(100, c.checkLogsPeriodically)
+	if o.Churn {
+		// Two operators, so that changes also compete.
+		c.after(100+c.rng.Int64N(200), c.operator)
+		c.after(100+c.rng.Int64N(200), c.operator)
+	}
 	return c
+}
+
+func (c *Cluster) addNode() *node {
+	nd := &node{id: len(c.nodes) + 1, disk: raft.NewMemDisk()}
+	c.nodes = append(c.nodes, nd)
+	c.group = append(c.group, 0)
+	return nd
+}
+
+// spare returns a running server that never got to join, or a new one, or nil
+// if there have been enough.
+func (c *Cluster) spare() *node {
+	for _, nd := range c.nodes[c.Nodes:] {
+		if !nd.joined && nd.rn != nil {
+			return nd
+		}
+	}
+	if len(c.nodes) == c.Nodes+extraNodes {
+		return nil
+	}
+	nd := c.addNode()
+	c.start(nd)
+	return nd
+}
+
+// operator adds or removes a server through whichever node says it leads,
+// and schedules itself again once it has the answer or gives up.
+func (c *Cluster) operator() {
+	again := func() { c.after(c.rng.Int64N(200), c.operator) }
+	l := c.leader()
+	if !c.Faults || l == nil {
+		again()
+		return
+	}
+	answered := false
+	answer := func(count *int, then func()) func(error) {
+		return func(err error) {
+			if err == nil {
+				*count++
+				then()
+			}
+			if !answered {
+				answered = true
+				again()
+			}
+		}
+	}
+	config, _ := l.rn.Members()
+	// Prefer three to five members, but pass through one and two as well.
+	n := len(config.Members)
+	if c.rng.IntN(6) < n-1 {
+		gone := c.nodes[config.Members[c.rng.IntN(n)].ID-1]
+		l.r.RemoveMember(gone.id, answer(&c.Stats.MembersRemoved, func() {
+			// Half of the removed servers stay on: nobody told them, and they
+			// must not be able to disturb the cluster.
+			if c.rng.IntN(2) == 0 {
+				gone.off = true
+				if gone.rn != nil {
+					c.after(1, func() { c.crash(gone) })
+				}
+			}
+		}))
+	} else if nd := c.spare(); nd != nil {
+		l.r.AddMember(raft.Member{ID: nd.id}, answer(&c.Stats.MembersAdded, func() { nd.joined = true }))
+	} else {
+		again()
+		return
+	}
+	c.flush(l)
+	c.after(1_000, func() {
+		if !answered { // the leader crashed; an answer will never come
+			answered = true
+			again()
+		}
+	})
 }
 
 func (c *Cluster) Now() int64 { return c.now }
@@ -119,9 +212,7 @@ func (c *Cluster) Heal() {
 	clear(c.group)
 	for _, nd := range c.nodes {
 		nd.disk.FailSync = false
-		if nd.rn == nil {
-			c.start(nd)
-		}
+		c.restart(nd)
 	}
 }
 
@@ -140,10 +231,15 @@ func (c *Cluster) Propose(data []byte) (uint64, bool) {
 	return 0, false
 }
 
-// Applied reports whether every node has applied index i.
+// Applied reports whether every member has applied index i.
 func (c *Cluster) Applied(i uint64) bool {
-	for _, nd := range c.nodes {
-		if nd.rn == nil || nd.applied < i {
+	l := c.leader()
+	if l == nil {
+		return false
+	}
+	config, _ := l.rn.Members()
+	for _, m := range config.Members {
+		if nd := c.nodes[m.ID-1]; nd.rn == nil || nd.applied < i {
 			return false
 		}
 	}
@@ -156,18 +252,20 @@ func (c *Cluster) start(nd *node) {
 		c.fail("node %d: recovery: %v", nd.id, err)
 		return
 	}
-	peers := make([]int, len(c.nodes))
-	for i := range peers {
-		peers[i] = i + 1
+	var members []raft.Member
+	if nd.id <= c.Nodes {
+		for id := 1; id <= c.Nodes; id++ {
+			members = append(members, raft.Member{ID: id})
+		}
 	}
 	nd.rn = raft.New(raft.Config{
 		ID:             nd.id,
-		Peers:          peers,
+		Members:        members,
 		ElectionTicks:  electionTicks,
 		HeartbeatTicks: heartbeatTicks,
 		Rand:           rand.New(rand.NewPCG(c.rng.Uint64(), c.rng.Uint64())),
 	}, st)
-	nd.r = kv.NewReplica(nd.rn, c.snapshotEvery)
+	nd.r = kv.NewReplica(nd.rn, c.SnapshotEvery, c.MaxSessions)
 	nd.applied = 0
 	nd.inc++
 	inc := nd.inc
@@ -184,6 +282,9 @@ func (c *Cluster) start(nd *node) {
 }
 
 func (c *Cluster) crash(nd *node) {
+	if nd.rn == nil {
+		return
+	}
 	nd.rn, nd.r = nil, nil
 	nd.inc++
 	nd.disk.Crash(c.rng)
@@ -296,7 +397,7 @@ func (c *Cluster) nemesis() {
 }
 
 func (c *Cluster) restart(nd *node) {
-	if nd.rn == nil {
+	if nd.rn == nil && !nd.off {
 		c.start(nd)
 		c.Stats.Restarts++
 	}
@@ -320,7 +421,7 @@ func (c *Cluster) apply(nd *node, e raft.Entry) {
 	}
 	nd.applied = e.Index
 	if prev, ok := c.committed[e.Index]; ok {
-		if prev.Term != e.Term || string(prev.Data) != string(e.Data) {
+		if !reflect.DeepEqual(prev, e) {
 			c.fail("node %d applied %+v at index %d, another node applied %+v", nd.id, e, e.Index, prev)
 		}
 		return
@@ -339,10 +440,10 @@ func (c *Cluster) restore(nd *node, s raft.Snapshot) {
 	if s.Index > c.lastIndex {
 		c.fail("node %d restored snapshot at %d beyond the last applied index %d", nd.id, s.Index, c.lastIndex)
 	}
-	if prev, ok := c.snapshots[s.Index]; ok && prev != string(s.Data) {
+	if prev, ok := c.snapshots[s.Index]; ok && !reflect.DeepEqual(prev, s) {
 		c.fail("node %d restored a snapshot at %d that differs from another node's", nd.id, s.Index)
 	}
-	c.snapshots[s.Index] = string(s.Data)
+	c.snapshots[s.Index] = s
 	nd.applied = s.Index
 }
 

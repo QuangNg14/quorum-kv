@@ -1,7 +1,9 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -18,18 +20,31 @@ const (
 	recHardState byte = iota + 1 // term uint64, vote uint64
 	recEntry                     // index uint64, term uint64, data
 	recTruncate                  // index uint64: drop entries from index on
+	recConfig                    // index uint64, term uint64, membership as JSON
+	recSynced                    // offset uint64: see synced
 )
+
+// ErrCorrupt means the log lost data that was already durable, which a crash
+// cannot do. The node may have acknowledged that data or voted on it, so it
+// must not rejoin with what is left. Remove it from the cluster and add a new
+// server, under a new ID, in its place.
+var ErrCorrupt = errors.New("raft: log is corrupt")
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
 // Storage persists a node's hard state and log in an append-only write-ahead
 // log of checksummed records, plus the latest snapshot in its own file.
+//
+// Every batch of records starts with a recSynced record holding its own
+// position in the file. A batch is written only after the one before it was
+// fsynced, so that record proves everything in front of it was durable.
 // Writes are buffered until Sync, which writes them and fsyncs. The first
 // error is sticky: after a failed write or fsync the durable state is
 // unknown, so the node must stop rather than continue.
 type Storage struct {
 	disk Disk
 	buf  []byte
+	size int // length of the log file, not counting buf
 	err  error
 
 	hs      HardState
@@ -38,8 +53,10 @@ type Storage struct {
 }
 
 // OpenStorage recovers state from d. A record that is incomplete or fails
-// its checksum is treated as a write torn by a crash: it and everything after
-// it are discarded and the file is truncated before new records are added.
+// its checksum was torn by a crash if it is in the last batch, the only one
+// that may not have been fsynced: it and everything after it are discarded
+// and the file is truncated before new records are added. Anywhere else it
+// is ErrCorrupt. Damage to the last batch cannot be told from a crash.
 func OpenStorage(d Disk) (*Storage, error) {
 	s := &Storage{disk: d}
 	b, err := d.ReadFile(snapFile)
@@ -55,6 +72,9 @@ func OpenStorage(d Disk) (*Storage, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p, n := readRecord(wal); n > 0 && p[0] != recSynced {
+		return nil, errors.New("raft: log was written by an incompatible version")
+	}
 	off := 0
 	for off < len(wal) {
 		payload, n := readRecord(wal[off:])
@@ -64,10 +84,14 @@ func OpenStorage(d Disk) (*Storage, error) {
 		off += n
 	}
 	if off < len(wal) {
+		if at, ok := synced(wal, off+1); ok {
+			return nil, fmt.Errorf("%w: bad record at byte %d, but everything before byte %d was durable", ErrCorrupt, off, at)
+		}
 		if err := d.Truncate(walFile, int64(off)); err != nil {
 			return nil, err
 		}
 	}
+	s.size = off
 	if err := s.trimToSnapshot(); err != nil {
 		return nil, err
 	}
@@ -90,13 +114,25 @@ func (s *Storage) SetHardState(hs HardState) {
 
 func (s *Storage) Append(entries []Entry) {
 	for _, e := range entries {
-		p := make([]byte, 17+len(e.Data))
-		p[0] = recEntry
+		kind, data := recEntry, e.Data
+		if e.Config != nil {
+			kind, data = recConfig, encodeConfig(*e.Config)
+		}
+		p := make([]byte, 17+len(data))
+		p[0] = kind
 		binary.LittleEndian.PutUint64(p[1:], e.Index)
 		binary.LittleEndian.PutUint64(p[9:], e.Term)
-		copy(p[17:], e.Data)
+		copy(p[17:], data)
 		s.write(p)
 	}
+}
+
+func encodeConfig(c Membership) []byte {
+	b, err := json.Marshal(c)
+	if err != nil {
+		panic(err) // a struct of integers and strings always encodes
+	}
+	return b
 }
 
 func (s *Storage) TruncateFrom(index uint64) {
@@ -117,13 +153,13 @@ func (s *Storage) SaveSnapshot(snap Snapshot, hs HardState, entries []Entry) {
 		s.err = err
 		return
 	}
-	s.buf = s.buf[:0]
+	s.buf, s.size = s.buf[:0], 0
 	s.SetHardState(hs)
 	s.Append(entries)
 	if err := s.disk.WriteFile(walFile, s.buf); err != nil {
 		s.err = err
 	}
-	s.buf = s.buf[:0]
+	s.buf, s.size = s.buf[:0], len(s.buf)
 }
 
 // Sync makes all earlier writes durable. It does nothing if there are none.
@@ -139,15 +175,37 @@ func (s *Storage) Sync() error {
 		s.err = err
 		return err
 	}
-	s.buf = s.buf[:0]
+	s.buf, s.size = s.buf[:0], s.size+len(s.buf)
 	return nil
 }
 
 func (s *Storage) write(payload []byte) {
-	var h [8]byte
-	binary.LittleEndian.PutUint32(h[0:], uint32(len(payload)))
-	binary.LittleEndian.PutUint32(h[4:], crc32.Checksum(payload, crcTable))
-	s.buf = append(append(s.buf, h[:]...), payload...)
+	if len(s.buf) == 0 {
+		p := make([]byte, 9)
+		p[0] = recSynced
+		binary.LittleEndian.PutUint64(p[1:], uint64(s.size))
+		s.buf = appendRecord(s.buf, p)
+	}
+	s.buf = appendRecord(s.buf, payload)
+}
+
+func appendRecord(b, payload []byte) []byte {
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(payload)))
+	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(payload, crcTable))
+	return append(b, payload...)
+}
+
+// synced looks for a recSynced record at or after from. The bad record before
+// it may have a wrong length, so every position is tried; a record that is
+// intact and holds its own position is not there by chance.
+func synced(wal []byte, from int) (at int, ok bool) {
+	for at := from; at < len(wal); at++ {
+		p, n := readRecord(wal[at:])
+		if n > 0 && p[0] == recSynced && len(p) == 9 && binary.LittleEndian.Uint64(p[1:]) == uint64(at) {
+			return at, true
+		}
+	}
+	return 0, false
 }
 
 // readRecord returns the payload of the record at the start of b and the
@@ -175,9 +233,15 @@ func (s *Storage) replay(p []byte) bool {
 	switch {
 	case p[0] == recHardState && len(p) == 17:
 		s.hs = HardState{Term: binary.LittleEndian.Uint64(p[1:]), Vote: int(binary.LittleEndian.Uint64(p[9:]))}
-	case p[0] == recEntry && len(p) >= 17:
+	case p[0] == recSynced && len(p) == 9:
+	case (p[0] == recEntry || p[0] == recConfig) && len(p) >= 17:
 		e := Entry{Index: binary.LittleEndian.Uint64(p[1:]), Term: binary.LittleEndian.Uint64(p[9:])}
-		if len(p) > 17 {
+		if p[0] == recConfig {
+			e.Config = new(Membership)
+			if json.Unmarshal(p[17:], e.Config) != nil {
+				return false
+			}
+		} else if len(p) > 17 {
 			e.Data = p[17:]
 		}
 		if n > 0 && e.Index != s.entries[n-1].Index+1 {
@@ -220,24 +284,35 @@ func (s *Storage) trimToSnapshot() error {
 	return nil
 }
 
-// Snapshot file: [crc32c uint32][index uint64][term uint64][data], with the
-// checksum covering everything after it.
+// Snapshot file: [magic][crc32c uint32][index uint64][term uint64]
+// [membership length uint32][membership as JSON][data], with the checksum
+// covering everything after it.
+const snapMagic = "QKVSNAP2"
+
 func encodeSnapshot(snap Snapshot) []byte {
-	b := make([]byte, 20+len(snap.Data))
-	binary.LittleEndian.PutUint64(b[4:], snap.Index)
-	binary.LittleEndian.PutUint64(b[12:], snap.Term)
-	copy(b[20:], snap.Data)
-	binary.LittleEndian.PutUint32(b, crc32.Checksum(b[4:], crcTable))
+	config := encodeConfig(snap.Config)
+	b := make([]byte, 0, len(snapMagic)+24+len(config)+len(snap.Data))
+	b = append(b, snapMagic+"\x00\x00\x00\x00"...)
+	b = binary.LittleEndian.AppendUint64(b, snap.Index)
+	b = binary.LittleEndian.AppendUint64(b, snap.Term)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(config)))
+	b = append(append(b, config...), snap.Data...)
+	sum := len(snapMagic)
+	binary.LittleEndian.PutUint32(b[sum:], crc32.Checksum(b[sum+4:], crcTable))
 	return b
 }
 
 func decodeSnapshot(b []byte) (Snapshot, error) {
-	if len(b) < 20 || binary.LittleEndian.Uint32(b) != crc32.Checksum(b[4:], crcTable) {
-		return Snapshot{}, errors.New("raft: snapshot file is corrupt")
+	bad := fmt.Errorf("%w or from an incompatible version: snapshot file", ErrCorrupt)
+	b, ok := bytes.CutPrefix(b, []byte(snapMagic))
+	if !ok || len(b) < 24 || binary.LittleEndian.Uint32(b) != crc32.Checksum(b[4:], crcTable) {
+		return Snapshot{}, bad
 	}
-	return Snapshot{
-		Index: binary.LittleEndian.Uint64(b[4:]),
-		Term:  binary.LittleEndian.Uint64(b[12:]),
-		Data:  b[20:],
-	}, nil
+	snap := Snapshot{Index: binary.LittleEndian.Uint64(b[4:]), Term: binary.LittleEndian.Uint64(b[12:])}
+	size, rest := uint64(binary.LittleEndian.Uint32(b[20:])), b[24:]
+	if size > uint64(len(rest)) || json.Unmarshal(rest[:size], &snap.Config) != nil {
+		return Snapshot{}, bad
+	}
+	snap.Data = rest[size:]
+	return snap, nil
 }
