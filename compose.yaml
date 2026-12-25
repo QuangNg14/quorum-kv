@@ -1,0 +1,59 @@
+# Three nodes, Prometheus and Grafana on one machine, without TLS. Clients use
+# ports 8001 to 8003, Prometheus is on 9090 and Grafana on 3000, all on
+# loopback only. node4 is a spare that joins when it is added:
+#
+#   docker compose up -d node4
+#   docker compose exec node1 /qkv member add 4 node4:7000   # on whichever node leads
+x-node: &node
+  build: .
+  image: quorum-kv
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  node1:
+    <<: *node
+    command: [node, -cluster=compose, -id=1, "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-raft-listen=:7000", "-http=:8000", -client-url=http://127.0.0.1:8001, "-admin=127.0.0.1:9100", "-ops=:9000", -dir=/data]
+    ports: ["127.0.0.1:8001:8000"]
+    volumes: ["data1:/data"]
+  node2:
+    <<: *node
+    command: [node, -cluster=compose, -id=2, "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-raft-listen=:7000", "-http=:8000", -client-url=http://127.0.0.1:8002, "-admin=127.0.0.1:9100", "-ops=:9000", -dir=/data]
+    ports: ["127.0.0.1:8002:8000"]
+    volumes: ["data2:/data"]
+  node3:
+    <<: *node
+    command: [node, -cluster=compose, -id=3, "-peers=1=node1:7000,2=node2:7000,3=node3:7000", "-raft-listen=:7000", "-http=:8000", -client-url=http://127.0.0.1:8003, "-admin=127.0.0.1:9100", "-ops=:9000", -dir=/data]
+    ports: ["127.0.0.1:8003:8000"]
+    volumes: ["data3:/data"]
+  node4:
+    <<: *node
+    profiles: [spare]
+    command: [node, -cluster=compose, -id=4, -raft-addr=node4:7000, "-raft-listen=:7000", "-http=:8000", -client-url=http://127.0.0.1:8004, "-admin=127.0.0.1:9100", "-ops=:9000", -dir=/data]
+    ports: ["127.0.0.1:8004:8000"]
+    volumes: ["data4:/data"]
+  prometheus:
+    image: prom/prometheus:v3.17.0
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    ports: ["127.0.0.1:9090:9090"]
+  grafana:
+    image: grafana/grafana:13.4.1
+    restart: unless-stopped
+    environment: # no sign-in, for viewing only: the port is on loopback
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/provisioning/dashboards/quorum-kv.json
+    volumes: ["./deploy/grafana:/etc/grafana/provisioning:ro"]
+    ports: ["127.0.0.1:3000:3000"]
+
+volumes:
+  data1:
+  data2:
+  data3:
+  data4:

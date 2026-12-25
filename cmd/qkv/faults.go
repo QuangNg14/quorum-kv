@@ -47,7 +47,10 @@ func faults(c *cluster, clients, trials int) error {
 	if err := verify(c, hc, w); err != nil {
 		return err
 	}
-	return failover(c, hc, trials)
+	if err := failover(c, hc, trials); err != nil {
+		return err
+	}
+	return replace(c, hc, clients)
 }
 
 // writeLog records every write the fault scenarios issue. Each write goes
@@ -256,4 +259,62 @@ func failover(c *cluster, hc *http.Client, trials int) error {
 	fmt.Printf("leader failover over %d process kills: time from kill to next acknowledged write p50 %s, p95 %s, max %s\n",
 		trials, ms(percentile(times, 0.50)), ms(percentile(times, 0.95)), ms(times[len(times)-1]))
 	return nil
+}
+
+// replace kills one node for good and puts a new one, with an empty disk, in
+// its place while clients keep writing. It ends by killing old nodes until
+// the new one is needed for a majority, so that a majority made up only on
+// paper would show.
+func replace(c *cluster, hc *http.Client, clients int) error {
+	w := &writeLog{acked: map[string]string{}, unknown: map[string]string{}}
+	var took time.Duration
+	var dead, id int
+	changed := make(chan error, 1)
+	go func() {
+		changed <- func() error {
+			time.Sleep(time.Second)
+			leader, err := c.waitLeader(10 * time.Second)
+			if err != nil {
+				return err
+			}
+			dead = leader%c.n + 1
+			c.kill(dead)
+			start := time.Now()
+			if err := c.change("remove", fmt.Sprint(dead)); err != nil {
+				return err
+			}
+			if id, err = c.reserve(); err != nil {
+				return err
+			}
+			if err := c.start(id); err != nil {
+				return err
+			}
+			err = c.change("add", fmt.Sprint(id), c.nodes[id-1].raft)
+			took = time.Since(start)
+			return err
+		}()
+	}()
+	acked, failed := writeFor(c, hc, clients, 5*time.Second, "replace", w)
+	if err := <-changed; err != nil {
+		return fmt.Errorf("replacing node %d: %w", dead, err)
+	}
+	leader, err := c.waitLeader(10 * time.Second)
+	if err != nil {
+		return err
+	}
+	s, err := c.status(leader)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("replacing a dead node: node %d removed and node %d added in %s with %d clients writing; %d writes acknowledged, %d failed\n",
+		dead, id, ms(took), clients, acked, failed)
+	alive := len(s.Members)
+	for _, m := range s.Members {
+		if m.ID != id && alive > len(s.Members)/2+1 {
+			c.kill(m.ID)
+			alive--
+		}
+	}
+	fmt.Printf("  then stopped old nodes until %d of %d were left, the new one among them\n  ", alive, len(s.Members))
+	return verify(c, hc, w)
 }

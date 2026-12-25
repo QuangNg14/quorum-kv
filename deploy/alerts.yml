@@ -1,0 +1,26 @@
+groups:
+  - name: quorum-kv
+    rules:
+      - alert: NoLeader
+        expr: sum(qkv_raft_is_leader) < 1 or absent(qkv_raft_is_leader)
+        for: 15s
+        labels: {severity: page}
+        annotations:
+          summary: No node is leader, so every read and write fails.
+      - alert: NodeDown
+        expr: up{job="quorum-kv"} == 0
+        for: 1m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.instance }} is down. One more failure in a three-node cluster stops writes."
+      - alert: ForeignMessages
+        expr: increase(qkv_raft_foreign_messages_total[5m]) > 0
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.instance }} gets Raft messages from another cluster. Its log names the sender: fix that node's -peers, or this one's -cluster."
+      - alert: SlowFsync
+        expr: histogram_quantile(0.99, sum by (instance, le) (rate(qkv_flush_duration_seconds_bucket[5m]))) > 0.1
+        for: 5m
+        labels: {severity: ticket}
+        annotations:
+          summary: "{{ $labels.instance }} takes over 100ms at p99 to flush. Past the 150ms election timeout it will cause elections."

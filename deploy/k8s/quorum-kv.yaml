@@ -1,0 +1,130 @@
+# Three nodes, one per host where possible, each with its own volume.
+# Needs Kubernetes 1.31 or later for StatefulSet start ordinals.
+#
+# To grow the cluster, start more pods and then add each one through the pod
+# that leads. To shrink it, remove the member before its pod.
+#
+#   kubectl scale statefulset/qkv --replicas=4
+#   kubectl exec qkv-1 -- /qkv member add 4 qkv-4.qkv-peers:7000
+apiVersion: v1
+kind: Service
+metadata:
+  name: qkv-peers
+spec:
+  clusterIP: None
+  # Nodes must find each other before there is a leader, and therefore before
+  # any of them is ready.
+  publishNotReadyAddresses: true
+  selector: {app: qkv}
+  ports: [{name: raft, port: 7000}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: qkv
+spec:
+  selector: {app: qkv}
+  ports: [{name: http, port: 8000}]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: qkv
+spec:
+  maxUnavailable: 1 # draining two of three nodes at once would lose the majority
+  selector:
+    matchLabels: {app: qkv}
+---
+# Only nodes may speak Raft. This limits who can reach the port; add the
+# -peer-* flags to authenticate and encrypt the traffic as well.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: qkv
+spec:
+  podSelector:
+    matchLabels: {app: qkv}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: qkv}}}]
+      ports: [{port: raft}]
+    - ports: [{port: http}, {port: ops}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: qkv
+spec:
+  serviceName: qkv-peers
+  replicas: 3
+  ordinals: {start: 1} # node IDs start at 1
+  podManagementPolicy: Parallel # a single node cannot become ready alone
+  selector:
+    matchLabels: {app: qkv}
+  template:
+    metadata:
+      labels: {app: qkv}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9000"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app: qkv}
+      containers:
+        - name: qkv
+          image: quorum-kv:latest # build it and push it to a registry the cluster can pull from
+          imagePullPolicy: IfNotPresent
+          args:
+            - node
+            - -cluster=$(NAMESPACE)
+            - -id=$(NODE_ID)
+            # The first members. Leave this as it is when the cluster grows.
+            - -peers=1=qkv-1.qkv-peers:7000,2=qkv-2.qkv-peers:7000,3=qkv-3.qkv-peers:7000
+            - -raft-addr=qkv-$(NODE_ID).qkv-peers:7000
+            - -raft-listen=:7000
+            - -http=:8000
+            - -client-url=http://qkv-$(NODE_ID).qkv-peers:8000
+            - -admin=127.0.0.1:9100 # reached with kubectl exec
+            - -ops=:9000
+            - -dir=/data
+          env:
+            - name: NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: NODE_ID
+              valueFrom:
+                fieldRef: {fieldPath: "metadata.labels['apps.kubernetes.io/pod-index']"}
+          ports:
+            - {name: raft, containerPort: 7000}
+            - {name: http, containerPort: 8000}
+            - {name: ops, containerPort: 9000}
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: ops}
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts: [{name: data, mountPath: /data}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 1Gi}}

@@ -4,27 +4,40 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"math/rand/v2"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/QuangNg14/quorum-kv/kv"
 )
 
+// ErrRejected means the server refused the request as invalid, for example
+// because it was too large. It did not take effect and a retry cannot help.
+var ErrRejected = errors.New("request rejected")
+
 // Client sends one request at a time to a cluster, following leader hints
-// and retrying with the same sequence number until the request succeeds or
-// its context expires. Retries are safe because the state machine applies
-// each (session, sequence number) at most once.
+// and retrying until the request succeeds or its context expires. It starts a
+// session with its first write, and a retried write keeps its sequence number,
+// so the state machine applies it at most once.
 type Client struct {
-	addrs   []string // HTTP base URL of node i+1
+	seeds   []string // base URLs the client was given
+	urls    []string // seeds, the current members, and leader hints
+	nodes   string   // the last nodesHeader seen
 	http    *http.Client
-	session uint64
+	session uint64 // 0 until the first write
 	seq     uint64
-	leader  int // index into addrs of the node to try first
+	leader  int // index into urls of the node to try first
 }
 
-func NewClient(addrs []string, hc *http.Client) *Client {
-	return &Client{addrs: addrs, http: hc, session: rand.Uint64(), leader: rand.IntN(len(addrs))}
+// NewClient returns a client for the cluster whose nodes have the given base
+// URLs. One reachable node is enough if the nodes advertise their own.
+func NewClient(urls []string, hc *http.Client) *Client {
+	return &Client{seeds: slices.Clone(urls), urls: slices.Clone(urls), http: hc, leader: rand.IntN(len(urls))}
 }
 
 func (c *Client) Get(ctx context.Context, key string) (string, error) {
@@ -42,30 +55,80 @@ func (c *Client) CAS(ctx context.Context, key, expect, value string) (bool, erro
 	return r.OK, err
 }
 
-// Do runs op. If it returns an error, op may or may not have taken effect.
+// Do runs op. If it returns an error other than ErrRejected, a write may or
+// may not have taken effect.
 func (c *Client) Do(ctx context.Context, op kv.Op) (kv.Result, error) {
-	c.seq++
-	op.Client, op.Seq = c.session, c.seq
-	body, err := json.Marshal(op)
-	if err != nil {
-		return kv.Result{}, err
+	if op.Kind != kv.Put && op.Kind != kv.CAS {
+		res, _, err := c.send(ctx, op)
+		return res, err
 	}
 	for {
-		resp, err := c.try(ctx, c.addrs[c.leader], body)
+		if c.session == 0 {
+			res, _, err := c.send(ctx, kv.Op{Kind: kv.Register})
+			if err != nil {
+				return kv.Result{}, err
+			}
+			c.session, c.seq = res.Client, 0
+		}
+		c.seq++
+		op.Client, op.Seq = c.session, c.seq
+		res, tries, err := c.send(ctx, op)
+		if !errors.Is(err, kv.ErrSessionExpired) {
+			return res, err
+		}
+		c.session = 0
+		if tries > 1 { // an earlier try may have been applied before the session expired
+			return kv.Result{}, err
+		}
+	}
+}
+
+// send sends op until a node answers it, and returns how many tries it took.
+func (c *Client) send(ctx context.Context, op kv.Op) (res kv.Result, tries int, err error) {
+	body, err := json.Marshal(op)
+	if err != nil {
+		return kv.Result{}, 0, err
+	}
+	for tries = 1; ; tries++ {
+		resp, err := c.try(ctx, c.urls[c.leader], body)
 		if err == nil && resp.Error == "" {
-			return kv.Result{Value: resp.Value, OK: resp.OK}, nil
+			return kv.Result{Value: resp.Value, OK: resp.OK, Client: resp.Client}, tries, nil
 		}
-		if resp.Leader > 0 && resp.Leader-1 != c.leader {
-			c.leader = resp.Leader - 1
-		} else {
-			c.leader = (c.leader + 1) % len(c.addrs)
+		if errors.Is(err, ErrRejected) || errors.Is(err, kv.ErrSessionExpired) {
+			return kv.Result{}, tries, err
 		}
+		c.follow(resp.LeaderURL)
 		select {
 		case <-ctx.Done():
-			return kv.Result{}, ctx.Err()
+			return kv.Result{}, tries, ctx.Err()
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
+}
+
+// follow points the client at the hinted leader, or at the next node it knows
+// if there is no hint or the hinted node just failed to answer.
+func (c *Client) follow(leader string) {
+	if leader == "" || leader == c.urls[c.leader] {
+		c.leader = (c.leader + 1) % len(c.urls)
+		return
+	}
+	if c.leader = slices.Index(c.urls, leader); c.leader < 0 {
+		c.urls = append(c.urls, leader)
+		c.leader = len(c.urls) - 1
+	}
+}
+
+// learn replaces the nodes the client goes through with the current members.
+// It keeps the ones it was given, in case the others are ever all gone.
+func (c *Client) learn(nodes string) {
+	if nodes == "" || nodes == c.nodes {
+		return
+	}
+	c.nodes = nodes
+	current := c.urls[c.leader]
+	c.urls = slices.Compact(slices.Sorted(slices.Values(slices.Concat(strings.Split(nodes, ","), c.seeds, []string{current}))))
+	c.leader = slices.Index(c.urls, current)
 }
 
 func (c *Client) try(ctx context.Context, addr string, body []byte) (Response, error) {
@@ -78,6 +141,14 @@ func (c *Client) try(ctx context.Context, addr string, body []byte) (Response, e
 		return Response{}, err
 	}
 	defer resp.Body.Close()
+	c.learn(resp.Header.Get(nodesHeader))
+	if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return Response{}, fmt.Errorf("%w: %s: %s", ErrRejected, resp.Status, bytes.TrimSpace(msg))
+	}
+	if resp.StatusCode == http.StatusGone {
+		return Response{}, kv.ErrSessionExpired
+	}
 	var r Response
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		return Response{}, err

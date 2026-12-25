@@ -143,7 +143,9 @@ func (d *OSDisk) close(name string) {
 var ErrCrashDuringSync = errors.New("simulated crash during fsync")
 
 // MemDisk is an in-memory Disk for deterministic simulation. Crash discards
-// a random part of each file's unsynced tail, which can leave a torn record.
+// a random part of each file's unsynced tail, which can leave a torn record,
+// and may scramble what is left of it, as when sectors reach the disk out of
+// order.
 // WriteFile is atomic and durable at once, so MemDisk assumes renames and
 // directory entries survive a crash.
 type MemDisk struct {
@@ -206,6 +208,10 @@ func (d *MemDisk) Crash(r *rand.Rand) {
 		f := d.files[name]
 		keep := f.synced + r.IntN(len(f.data)-f.synced+1)
 		f.data = slices.Clone(f.data[:keep])
+		if keep > f.synced && r.IntN(2) == 0 {
+			lost := f.data[f.synced+r.IntN(keep-f.synced):]
+			clear(lost[:1+r.IntN(len(lost))])
+		}
 		f.synced = keep
 	}
 	d.FailSync = false

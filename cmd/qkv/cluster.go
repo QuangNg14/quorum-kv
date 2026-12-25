@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/QuangNg14/quorum-kv/internal/localport"
 	"github.com/QuangNg14/quorum-kv/server"
 )
 
@@ -21,30 +21,32 @@ import (
 // own data directory, so killing one is a real crash.
 type cluster struct {
 	dir      string
-	n        int
+	n        int // nodes started so far, with IDs 1 to n
 	maxBatch int
-	peers    string   // -peers flag value
-	httpAddr []string // client API address of node i+1
-	urls     []string
+	peers    string // -peers flag value
+	nodes    []addrs
 	procs    map[int]*exec.Cmd
 	hc       *http.Client
 }
+
+// addrs holds where to reach one node.
+type addrs struct{ raft, http, admin, ops string }
+
+func (a addrs) url() string { return "http://" + a.http }
 
 func startCluster(n, maxBatch int) (*cluster, error) {
 	dir, err := os.MkdirTemp("", "quorum-kv-")
 	if err != nil {
 		return nil, err
 	}
-	ports, err := freePorts(2 * n)
-	if err != nil {
-		return nil, err
-	}
-	c := &cluster{dir: dir, n: n, maxBatch: maxBatch, procs: map[int]*exec.Cmd{}, hc: &http.Client{Timeout: time.Second}}
+	c := &cluster{dir: dir, maxBatch: maxBatch, procs: map[int]*exec.Cmd{}, hc: &http.Client{Timeout: time.Second}}
 	var peers []string
-	for i := range n {
-		peers = append(peers, fmt.Sprintf("%d=127.0.0.1:%d", i+1, ports[i]))
-		c.httpAddr = append(c.httpAddr, fmt.Sprintf("127.0.0.1:%d", ports[n+i]))
-		c.urls = append(c.urls, fmt.Sprintf("http://127.0.0.1:%d", ports[n+i]))
+	for range n {
+		id, err := c.reserve()
+		if err != nil {
+			return nil, err
+		}
+		peers = append(peers, fmt.Sprintf("%d=%s", id, c.nodes[id-1].raft))
 	}
 	c.peers = strings.Join(peers, ",")
 	for id := 1; id <= n; id++ {
@@ -56,6 +58,18 @@ func startCluster(n, maxBatch int) (*cluster, error) {
 	return c, nil
 }
 
+// reserve picks addresses for the next node and returns its ID.
+func (c *cluster) reserve() (int, error) {
+	p, err := freePorts(4)
+	if err != nil {
+		return 0, err
+	}
+	at := func(i int) string { return fmt.Sprintf("127.0.0.1:%d", p[i]) }
+	c.nodes = append(c.nodes, addrs{raft: at(0), http: at(1), admin: at(2), ops: at(3)})
+	c.n++
+	return c.n, nil
+}
+
 func (c *cluster) start(id int) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -65,12 +79,19 @@ func (c *cluster) start(id int) error {
 	if err != nil {
 		return err
 	}
+	at := c.nodes[id-1]
 	cmd := exec.Command(exe, "node",
+		"-cluster", filepath.Base(c.dir),
 		"-id", fmt.Sprint(id),
 		"-peers", c.peers,
-		"-http", c.httpAddr[id-1],
+		"-raft-addr", at.raft,
+		"-http", at.http,
+		"-client-url", at.url(),
+		"-admin", at.admin,
+		"-ops", at.ops,
 		"-dir", filepath.Join(c.dir, fmt.Sprint(id)),
-		"-max-batch", fmt.Sprint(c.maxBatch))
+		"-max-batch", fmt.Sprint(c.maxBatch),
+		"-fault-injection")
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		logf.Close()
@@ -100,7 +121,7 @@ func (c *cluster) close() {
 
 func (c *cluster) status(id int) (server.Status, error) {
 	var s server.Status
-	resp, err := c.hc.Get(c.urls[id-1] + "/status")
+	resp, err := c.hc.Get(c.nodes[id-1].url() + "/status")
 	if err != nil {
 		return s, err
 	}
@@ -128,6 +149,26 @@ func (c *cluster) waitLeader(timeout time.Duration) (int, error) {
 	return 0, errors.New("no leader elected")
 }
 
+// change runs one membership command on the node that leads. That node may stop
+// leading at any moment, for example when a busy machine stalls it, so a 503
+// goes to its successor. Asking twice is safe: a change that was already made
+// succeeds at once.
+func (c *cluster) change(args ...string) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		leader, err := c.waitLeader(time.Until(deadline))
+		if err != nil {
+			return err
+		}
+		_, err = member("http://"+c.nodes[leader-1].admin, args)
+		var refused *callError
+		if !errors.As(err, &refused) || refused.code != http.StatusServiceUnavailable || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // partition splits the nodes into groups that cannot reach each other.
 // Calling it with all nodes in one group heals the network.
 func (c *cluster) partition(groups ...[]int) error {
@@ -145,7 +186,7 @@ func (c *cluster) partition(groups ...[]int) error {
 			}
 		}
 		body, _ := json.Marshal(map[string][]int{"block": block})
-		resp, err := c.hc.Post(c.urls[id-1]+"/admin/partition", "application/json", bytes.NewReader(body))
+		resp, err := c.hc.Post(c.nodes[id-1].url()+"/admin/partition", "application/json", bytes.NewReader(body))
 		if err != nil {
 			return err
 		}
@@ -166,18 +207,21 @@ func (c *cluster) all() []int {
 }
 
 func (c *cluster) client(hc *http.Client) *server.Client {
-	return server.NewClient(c.urls, hc)
+	var urls []string
+	for _, a := range c.nodes {
+		urls = append(urls, a.url())
+	}
+	return server.NewClient(urls, hc)
 }
 
 func freePorts(n int) ([]int, error) {
 	var ports []int
 	for range n {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		port, err := localport.Free()
 		if err != nil {
 			return nil, err
 		}
-		defer ln.Close()
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+		ports = append(ports, port)
 	}
 	return ports, nil
 }

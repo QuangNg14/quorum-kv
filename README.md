@@ -1,54 +1,112 @@
 # quorum-kv
 
-A replicated key-value store built on a Raft implementation written from the
-extended Raft paper (Ongaro and Ousterhout, "In Search of an Understandable
-Consensus Algorithm"). It is written in Go using only the standard library;
-the tests also use [Porcupine](https://github.com/anishathalye/porcupine) to
-check linearizability.
+A replicated key-value store that keeps working, and never loses an
+acknowledged write, when a minority of its servers crash or are cut off. It is
+built in Go on a Raft implementation written from the paper, and checked by a
+simulator that breaks the network, the disks and the membership on purpose.
 
-- `raft/`: leader election, log replication, commit, persistence, snapshots
-  and InstallSnapshot.
-- `kv/`: the state machine (Get, Put, compare-and-set) with client sessions,
+- **Linearizable** reads, writes and compare-and-set. Reads write nothing to
+  the log.
+- **Live membership changes.** Servers can be added, removed and replaced
+  while clients keep writing.
+- **0 linearizability violations** in 750 fault-injected histories (407,000
+  operations), and every one of 31 bugs injected on purpose was caught.
+- **Operable**: Docker Compose and Kubernetes, Prometheus metrics, a Grafana
+  dashboard, alerts, probes, mutual TLS and graceful shutdown.
+
+![Grafana dashboard while the leader is stopped and a new server takes its place](docs/dashboard.png)
+
+*The dashboard under load. The leader, node 2, is stopped and replaced by a new
+server, node 4. The term rises once: one election.*
+
+```mermaid
+flowchart LR
+  C[Client] -->|"JSON over HTTP or TLS"| L
+  O[Operator] -->|"qkv member add / remove"| L
+  subgraph cluster
+    L["Leader<br/>one server loop"]
+    F1[Follower]
+    F2[Follower]
+    L -->|"AppendEntries, snapshots<br/>TCP, mutual TLS"| F1
+    L --> F2
+  end
+  L --> D1[("log + snapshot")]
+  F1 --> D2[("log + snapshot")]
+  F2 --> D3[("log + snapshot")]
+  cluster -.->|"/metrics"| P[Prometheus] --> G[Grafana, alerts]
+```
+
+A write is acknowledged once a majority has it on disk. One loop iteration
+takes every request that is waiting, makes them durable with a single fsync and
+sends one message to each follower.
+
+## Try it
+
+```
+docker compose up -d --build
+curl -X POST localhost:8001/kv -d '{"kind":"put","key":"city","value":"Houston"}'
+curl -X POST localhost:8001/kv -d '{"kind":"get","key":"city"}'
+```
+
+A node that does not lead answers `503` with the leader's URL. Clients use
+ports 8001 to 8003, and Grafana is on <http://localhost:3000>. Now replace a
+server while it runs, asking the node that leads:
+
+```
+docker compose stop node3
+docker compose up -d node4
+docker compose exec node1 /qkv member remove 3
+docker compose exec node1 /qkv member add 4 node4:7000
+```
+
+`./scripts/smoke.sh` does all of this on a throwaway cluster and checks that no
+acknowledged write is lost.
+
+## Code
+
+- `raft/`: leader election, log replication, membership changes, consistent
+  reads, storage and snapshots. Standard library only.
+- `kv/`: the state machine (get, put, compare-and-set) with client sessions,
   and the replica that connects it to a Raft node.
 - `sim/`: a deterministic, seeded simulator that runs whole clusters through
-  network and disk faults and checks Raft's safety properties and
-  linearizability.
-- `server/`, `cmd/qkv/`: a node process (Raft over TCP, clients over HTTP),
-  a client, and tools that run a local multi-process cluster to measure
-  throughput, partitions and failover.
+  network, disk and membership faults, and checks linearizability with
+  [Porcupine](https://github.com/anishathalye/porcupine).
+- `server/`, `cmd/qkv/`: the node process, a client, and tools that change
+  membership and measure throughput, partitions and failover.
+- `compose.yaml`, `deploy/`: Compose, Kubernetes, Prometheus and Grafana.
 
 ## What it guarantees
 
-Fault model: node processes crash and restart (crash-recovery); the network
-may drop, delay, reorder and duplicate messages and partition nodes; a crash
-may tear the last write to the log. Nodes are not malicious. Machine power
-loss is outside the tested model (see Durability below).
+Fault model: node processes crash and restart; the network may drop, delay,
+reorder and duplicate messages and partition nodes; a crash may tear or
+scramble the last write to the log. Nodes are not malicious. Machine power loss
+is outside the tested model (see Durability below).
 
 Under that model:
 
 - **Linearizable operations.** Get, Put and CAS take effect atomically at
-  some point between request and response. Reads go through the log like
-  writes.
-- **At-most-once retries.** Each client tags requests with a session ID and
-  sequence number and keeps one request outstanding. Only a retry of the
-  client's latest request returns that request's original result. A request
-  that arrives with an older sequence number, for example a timed-out
-  request still in flight, has no effect; the reply carries the latest
-  request's result and the client must ignore it. A failed or timed-out
-  request has an unknown outcome. `server.Client.Do` retries internally with
-  the same sequence number until its context expires, but every call to
-  `Do` takes a new sequence number, so calling `Do` again after a timeout is
-  a new operation, not a retry.
+  some point between request and response.
+- **At-most-once retries.** A client registers a session, tags each write with
+  the session and a sequence number, and keeps one request outstanding. A retry
+  of its latest write returns the original result. A write that arrives with an
+  older number has no effect. The cluster keeps the 100,000 sessions used most
+  recently; a write from one it dropped is refused with `410`, never applied a
+  second time. `server.Client` does all of this. A plain write without a
+  session, like the ones above, has no such protection if you retry it.
+- **Unknown outcomes are reported as errors.** A failed or timed-out write may
+  or may not have taken effect. `server.Client.Do` retries until its context
+  expires, but calling `Do` again is a new operation, not a retry.
 - **Durability.** A write is acknowledged only after a majority of nodes
-  have fsynced it to their logs. What is tested is that acknowledged writes
-  survive process crashes of any minority, including crashes that tear the
-  last write. Surviving machine power loss also depends on directory
-  entries being durable. Outside Windows the code fsyncs the data
+  have fsynced it. What is tested is that acknowledged writes survive process
+  crashes of any minority. Surviving machine power loss also depends on
+  directory entries being durable. Outside Windows the code fsyncs the data
   directory after creating the log and after renaming a new snapshot into
-  place. Go cannot fsync a directory on Windows, so there a power failure
-  soon after either step could undo it. Power loss was not tested.
-- **Availability.** The cluster makes progress while a majority of nodes are
-  up and can reach each other. Without a majority it rejects or times out
+  place. Go cannot fsync a directory on Windows. Power loss was not tested.
+- **Damaged disks are reported.** A node whose log lost data that was already
+  durable refuses to start, instead of coming back without entries it had
+  acknowledged.
+- **Availability.** The cluster makes progress while a majority of its members
+  are up and can reach each other. Without a majority it rejects or times out
   requests; it does not acknowledge them.
 
 ## Design
@@ -57,10 +115,11 @@ Under that model:
 feeds it ticks, messages and proposals, then calls `Ready`, which fsyncs
 storage and returns outgoing messages and newly committed entries. Nothing
 leaves the node before its state is durable. The implementation follows
-Figure 2 of the paper, plus these parts of the paper and small additions:
+Figure 2 of the paper, plus these parts of the paper, of Ongaro's dissertation
+and small additions:
 
-- A new leader appends a no-op entry so it can commit entries from earlier
-  terms (section 5.4.2, section 8).
+- A new leader appends an entry of its own so it can commit entries from
+  earlier terms (section 5.4.2, section 8).
 - Candidates resend RequestVote to peers that have not voted, because the
   paper retries RPCs that get no response (section 5.1).
 - A follower that rejects AppendEntries tells the leader where its
@@ -71,144 +130,243 @@ Figure 2 of the paper, plus these parts of the paper and small additions:
 - Check-quorum (not in the paper): a leader that has not heard from a
   majority for an election timeout steps down, so clients of a partitioned
   leader are redirected instead of waiting.
+- Pre-vote (dissertation, section 9.6): before raising its term, a node asks
+  the others whether they would vote for it, and a node that has heard from a
+  leader within an election timeout refuses. A node that cannot hear a healthy
+  leader, or that was removed and does not know it, therefore cannot depose it.
 
-**Storage.** Term, vote and log entries go to an append-only write-ahead
-log. Each record is `[length][CRC32C][type][payload]`. On recovery, the first
-record that is incomplete or fails its checksum is treated as a torn write:
-it and everything after it are discarded and the file is truncated. A
-snapshot is written to its own file (write temp file, fsync, rename), then
+**Reads** (dissertation, section 6.4). The leader sends one round of messages
+and answers once a majority has replied to that round, which proves that no
+newer leader existed when the read arrived. It also waits until it has applied
+everything committed by then. All reads that arrive together share a round. It
+does not use a lease, which would skip the round but trust clocks.
+
+**Membership** (dissertation, chapter 4). The set of voters is an entry in the
+log, and each node uses the latest one it holds. Servers are added and removed
+one at a time:
+
+- A new server first receives the whole log without counting toward any
+  majority. If it stops making progress, the change is dropped.
+- The leader refuses a change while another is pending. A change that arrives
+  before the leader has committed an entry in its own term waits for that, a few
+  milliseconds. Without the second rule, two leaders could each commit a
+  different change (a flaw found in the first published version).
+- It refuses to remove a server if those left would have no reachable majority.
+- A removed ID can never return. A server that comes back with an empty disk
+  under its old ID has forgotten its votes and entries.
+- Replies from the leader list the current servers, so a client keeps up even if
+  every server it started with has been replaced.
+
+**Cluster name.** Every message carries the name given with `-cluster`, and a
+node ignores, logs and counts messages with another one. Node IDs repeat from
+one cluster to the next, so without a name a reused address or a wrong `-peers`
+entry could make a leader count a copy on another cluster's server as one of its
+own. A leader also ignores a follower that claims to hold an entry it never sent.
+
+**Storage.** Term, vote and log entries go to an append-only write-ahead log.
+Each record is `[length][CRC32C][type][payload]`, and each batch starts with a
+marker that holds its own position. A batch is written only after the one
+before it was fsynced, so a marker proves that everything in front of it was
+durable. On recovery, a bad record in the last batch is a write torn by a crash
+and is cut off; a bad record with a marker after it is corruption, and the node
+stops. A snapshot is written to its own file (temp file, fsync, rename), then
 the log is rewritten to hold only the entries after it. If a crash happens
-between those two steps, recovery keeps the old log's entries after the
-snapshot only if the log contains the snapshot's last entry with the same
-term, which is the rule InstallSnapshot uses.
+between those two steps, recovery keeps the old log's entries only if the log
+contains the snapshot's last entry with the same term, which is the rule
+InstallSnapshot uses.
 
-**Replica and server.** `kv.Replica` proposes each request and completes it
-when its entry is applied. If the applied entry has a different term, or the
-node stops being leader, it tells the client to retry. Every 10,000 entries
-(configurable) it compacts the log into a JSON snapshot of the data and
-session table. The server runs everything on one goroutine. Each loop
-iteration handles up to `-max-batch` queued client requests and Raft
-messages, then performs one fsync and one send per peer. With
-`-max-batch 1`, each request gets its own fsync and its own AppendEntries.
-Nodes exchange gob-encoded messages over TCP, one connection per peer.
+**Replica and server.** `kv.Replica` proposes each write and completes it when
+its entry is applied. If the applied entry has a different term, or the node
+stops being leader, it tells the client to retry. Every 10,000 entries
+(configurable) it compacts the log into a JSON snapshot of the data and the
+sessions. The server runs everything on one goroutine. Each loop iteration
+handles up to `-max-batch` queued requests and Raft messages, then performs one
+fsync and one send per peer. Nodes exchange gob-encoded messages over TCP, one
+connection per peer. A sender drops a connection as soon as the peer closes it
+and, on Linux, after one second without an acknowledgment, then looks the
+peer's address up again.
 
 ## Testing
 
 ```
-go test ./...          # about 1 minute
+go test ./...          # about 20 seconds; with -race, about 3 minutes
 go test ./... -short   # a few seconds
 go test ./sim -v       # prints the counts below
 ```
 
-**Unit tests** (`raft/`, `kv/`) cover specific scenarios from the paper:
-the Figure 8 commit rule, the election restriction, a vote surviving a
-restart, a delayed AppendEntries that must not truncate, conflict
-replacement surviving a restart, rejection hints, InstallSnapshot discarding
-or keeping the log, a leader sending a snapshot to a lagging follower,
-recovery from a torn write at every byte offset of the last record, a crash
-between writing a snapshot and rewriting the log, at-most-once retries and
-CAS, and a deposed leader whose pending entry is replaced and committed in
-one message.
-
 **Simulation** (`sim/`). A single-threaded event loop runs a whole cluster
-in virtual time. Every delay, drop, partition and crash comes from one seed,
-so a failing seed replays exactly. While a fault schedule runs, the
-simulator:
+in virtual time. Every delay, drop, partition, crash and membership change
+comes from one seed, so a failing seed replays exactly. While a fault schedule
+runs, the simulator:
 
 - drops 5% of messages, duplicates 2%, delays them 1 to 10ms with an
   occasional extra delay of up to 100ms (which reorders them);
 - every 50 to 300ms, heals the network, splits nodes into random groups,
-  isolates the leader, crashes a node, crashes a node during its next fsync
-  (keeping a random prefix of the unsynced bytes, which can tear a record),
-  or crashes and restarts a node within 30ms;
-- crashes a node right after it handles a message with probability 0.2%,
-  then restarts it within 5ms.
+  isolates the leader, crashes a node, crashes a node during its next fsync, or
+  crashes and restarts a node within 30ms;
+- crashes a node right after it handles a message with probability 0.2%;
+- in a third of the runs, has two operators add and remove servers at the same
+  time, through whichever node says it leads. Half of the removed servers are
+  left running, without being told;
+- in a third of the runs, keeps fewer sessions than there are clients, so
+  sessions expire all the time.
 
 The simulated disk keeps synced bytes and, on a crash, a random prefix of
-unsynced ones. It treats snapshot writes and renames as atomic and durable.
+unsynced ones, half the time with a stretch of zeros in it. It treats snapshot
+writes and renames as atomic and durable.
 
 After every event it checks Election Safety and Leader Completeness, and on
 every apply it checks State Machine Safety. It checks Log Matching every
 100ms and checks that snapshots taken at the same index are identical.
-After the faults stop, the cluster must make progress again. Each scenario
-runs on 3- and 5-node clusters, with compaction off and with a snapshot
-every 25 entries.
+After the faults stop, the cluster must make progress again.
 
 | Test | What runs | Result |
 |---|---|---|
-| `TestRaftSafetyUnderFaults` | 600 runs × 10s virtual time, one client proposing every 20ms | No invariant violations. Injected: 6,838 crashes (1,445 during fsync), 7,487 partitions, 898,534 dropped messages, 3,429 elections won, 1,345 InstallSnapshots |
-| `TestLinearizableUnderFaults` | 500 histories, each with 5 clients on 3 keys: 5s with faults, 2s after healing | No linearizability violations in 500 tested histories: 220,335 operations (87,903 reads, 88,226 puts, 44,206 CAS), of which 4,936 timed out and are checked as unknown outcomes. Injected: 3,862 crashes, 3,325 partitions, 3,916 InstallSnapshots |
+| Raft safety | 900 runs of 10 seconds: 150 seeds in each of 6 setups (3 or 5 nodes, compaction, membership changes); 163,373 proposals; 12,403 crashes, 1,438 of them during an fsync; 11,288 partitions; 5,942 leader changes; 2,814 servers added and 2,360 removed | 0 violations |
+| Linearizability | 750 histories: 125 seeds in each of 6 setups; 407,074 operations: 401,503 acknowledged, 5,571 with an unknown outcome; 224,974 reads, 121,270 puts, 60,830 CAS; 7,341 crashes, 854 of them during an fsync; 5,185 partitions; 4,223 leader changes; 1,798 servers added and 1,350 removed; 9,879 sessions expired; 1,930 snapshots sent | 0 violations |
 
 A passing run means no violation was found in these schedules; it is not a
 proof.
 
-**Linearizability check (Porcupine).** Porcupine checks each key's history
-against a sequential model of a register with CAS. Timed-out operations
-stay in the history with an unknown result and may take effect at any time
-after their call. Porcupine sees operations, not session IDs or sequence
-numbers, so a timed-out write that takes effect after its client's later
-request would still look linearizable to it.
+Porcupine checks each key's history against a sequential model of a register
+with CAS. Timed-out operations stay in the history with an unknown result and
+may take effect at any time after their call. Porcupine sees operations, not
+sessions, so a timed-out write that takes effect after its client's later
+request would still look linearizable to it. The state machine itself prevents
+that case, and `TestMachineIgnoresStaleSequence` checks it.
 
-**Session check.** The state machine itself prevents that case: it ignores
-any request whose sequence number is not newer than the last one it applied
-for that session. `TestMachineIgnoresStaleSequence` applies a client's
-request after its next one and checks that it has no effect, and
-`TestMachineAppliesRetryOnce` checks that a retry is applied once.
-
-**Checking the checks.** To confirm the harness detects real bugs, I
-injected one bug at a time and reran the tests:
+**Checking the checks.** To confirm that the tests detect real bugs, I injected
+one bug at a time and reran them. All 31 were caught, 15 of them by the
+simulator:
 
 | Injected bug | Caught by |
 |---|---|
-| Grant votes without the up-to-date-log check | Simulator (Leader Completeness) |
+| Answer reads without confirming leadership | Porcupine, unit test |
+| Read at the commit index a new leader happens to know | Porcupine, unit test |
+| Answer a read before its index is applied | Porcupine |
+| Allow two membership changes at once | Simulator (Leader Completeness), unit test |
+| Allow a membership change before the leader commits in its term | Simulator (Leader Completeness), unit test |
+| Leave the membership out of snapshots | Simulator (no progress), unit test |
+| Let a removed server win pre-votes while a leader is alive | Simulator (no progress), unit test |
+| Accept a write from an expired session | Porcupine, unit test |
+| Apply a retried write again | Porcupine, unit test |
+| Grant votes and pre-votes without the up-to-date-log check | Simulator (Leader Completeness), unit test |
 | Do not fsync the log | Simulator (Leader Completeness) |
-| Do not persist the vote | Simulator (two leaders in one term) |
-| Disable client sessions | Porcupine |
+| Do not persist the vote | Simulator (two leaders in a term), unit test |
 | Do not restore the snapshot into the state machine | Simulator (snapshots at the same index differ) |
-| Never send InstallSnapshot | Simulator (the leader panics reading compacted entries) |
-| Reply to the client without checking the applied entry's term | Unit test only |
+| Never send InstallSnapshot | Simulator (panic), unit test |
+| Start elections without a pre-vote | Simulator (no progress), unit test |
 | Commit an earlier-term entry by counting replicas (Figure 8) | Unit test only |
+| Take a new leader's unconfirmed membership for a pending change, or refuse a change because of it | Unit tests only |
+| Count a copy that the leader never sent, or accept messages from another cluster | Unit tests only |
+| Count a removed leader's own copy, or a joining server's | Unit tests only |
+| Keep a membership whose log entry was replaced | Unit test only |
+| Let a removed ID return | Unit test only |
+| Treat corruption as a torn write | Unit test only |
+| Grant votes, but not pre-votes, without the up-to-date-log check | Unit test only |
+| Grant a pre-vote while a leader is alive, or answer a stale one with nothing | Unit tests only |
+| Reply to the client without checking the applied entry's term | Unit test only |
 | Keep a conflicting log suffix on InstallSnapshot or during recovery | Unit tests only |
 
-At first the simulator missed the lost-vote bug: candidates sent RequestVote
-once per term, so a voter that crashed and restarted never received the
-second candidate's request. Retrying vote requests, as the paper does for any
-RPC without a response, closed that gap; it also means a lost vote request no
-longer costs a whole election timeout.
+Three of these found gaps in the tests first. The simulator missed the first bug
+until it had a client that only reads, and writers that give up on a cut-off
+leader sooner than it steps down. The bugs that only unit tests catch sit on
+paths that random schedules rarely reach, or need two rare events at once.
 
-The bugs marked "unit test only" sit on paths the simulator rarely or never
-reaches:
+**What the simulator could not find.** It runs one cluster at a time. Repeating
+the server tests, several processes at once, crashed a node once in more than
+200 runs. The new leader had one entry in its log, and a message said that
+node 2 held entry 150. Only a node of another test cluster, reached through a
+reused port, could have sent that. The same message in a unit test reproduced
+the crash and showed that the leader counted the copy. Cluster names and the
+check on follower claims came from this, and each now has a test.
 
-- **Missing term check on replies.** Porcupine caught this bug until deposed
-  leaders began failing their pending requests immediately. Now the bug needs
-  a single AppendEntries that both replaces and commits the deposed leader's
-  entry, which a unit test constructs directly.
-- **Figure 8.** This bug cannot occur through real messages here. Every
-  acknowledgment a new leader receives covers its own no-op entry, so the
-  current-term check never decides the outcome. A unit test pins the rule
-  anyway.
-- **Conflicting suffix.** The next AppendEntries overwrites a kept
-  conflicting suffix before it can commit.
+**Unit tests** also cover recovery with every byte of the last batch cut off or
+flipped (the node recovers), every earlier byte flipped (the node refuses to
+start), a crash between writing a snapshot and rewriting the log, and a one-way
+partition, which must not change the leader or the term.
 
-**Network integration test** (`server/`) runs three nodes in-process over
-TCP and HTTP and exercises Put, Get and CAS.
+**Server tests** (`server/`, `cmd/qkv/`) run nodes in-process over TCP and
+HTTP. One replaces all three servers of a cluster while a client that was told
+about a single node keeps writing. Others cover mutual TLS, where a forged
+high-term message from a sender without a peer certificate must not depose the
+leader; messages from another cluster; the 1 MiB request limit; a write in
+flight during shutdown; and the fault-injection endpoint being off by default.
+
+**Container tests.** `scripts/smoke.sh` stops the leader of a Compose cluster
+and replaces it with a new server. `scripts/k8s-smoke.sh` deletes the leader's
+pod in Kubernetes, then grows the cluster to four pods. Both check that an
+acknowledged write survives. The Kubernetes test found two problems that every
+test on one machine had missed, because there a killed process always resets
+its connections:
+
+1. When a pod was replaced, its peers kept writing into the connection to its
+   old address, where nothing answers, so the new pod never heard from the
+   leader. It kept starting elections: 174 terms in 35 seconds, with no end.
+   Dropping unanswered connections brought that to about 40 terms in 4.5
+   seconds, the time peers took to learn the new address.
+2. Those elections were needless, because the other two nodes had a working
+   leader. With pre-vote, replacing the leader's pod costs one election.
+
+CI runs all of this, plus gofmt, vet, staticcheck, `govulncheck` and the race
+detector, on every pull request.
 
 ## Running a cluster
 
+In Kubernetes, `deploy/k8s/quorum-kv.yaml` holds a StatefulSet with stable
+addresses and volumes, a disruption budget that lets one node go at a time, a
+network policy that admits only members to the Raft port, and probes. It
+expects an image named `quorum-kv` that the cluster can pull. To grow it:
+
+```
+kubectl scale statefulset/qkv --replicas=4
+kubectl exec qkv-1 -- /qkv member add 4 qkv-4.qkv-peers:7000   # on the pod that leads
+```
+
+As plain processes:
+
 ```
 go build -o qkv ./cmd/qkv
-./qkv node -id 1 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8001 -dir data/1
-./qkv node -id 2 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8002 -dir data/2
-./qkv node -id 3 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8003 -dir data/3
-
-curl -X POST localhost:8001/kv -d '{"kind":"put","key":"a","value":"1","client":7,"seq":1}'
-curl -X POST localhost:8001/kv -d '{"kind":"cas","key":"a","expect":"1","value":"2","client":7,"seq":2}'
-curl -X POST localhost:8001/kv -d '{"kind":"get","key":"a","client":7,"seq":3}'
-curl localhost:8001/status
+./qkv node -id 1 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8001 -admin 127.0.0.1:9101 -dir data/1
+./qkv node -id 2 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8002 -admin 127.0.0.1:9102 -dir data/2
+./qkv node -id 3 -peers 1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003 -http 127.0.0.1:8003 -admin 127.0.0.1:9103 -dir data/3
+./qkv member -admin http://127.0.0.1:9101 list
 ```
 
-A node that is not the leader answers `503` with the leader's ID.
-`server.Client` follows these hints and retries for you.
+`-peers` lists the first members and is read only until the data directory
+holds a membership. A node that is not in it waits until it is added.
+
+To make retries safe without `server.Client`, register a session once and
+number its writes:
+
+```
+curl -X POST localhost:8001/kv -d '{"kind":"register"}'            # {"ok":true,"client":42}
+curl -X POST localhost:8001/kv -d '{"kind":"cas","key":"city","expect":"Houston","value":"Austin","client":42,"seq":1}'
+```
+
+| Flag | Effect |
+|---|---|
+| `-cluster` | The cluster's name, `default` unless set. Give each cluster its own. The Kubernetes manifest uses the namespace. |
+| `-ops` | Serves `/metrics`, `/healthz` and `/readyz` on a separate address. Liveness fails when the server loop has been stuck for 10 seconds, for example on a disk; readiness fails while the node knows no leader or is stopping. |
+| `-admin` | Serves `/members` for `qkv member`. Off by default. It has no authentication, so keep it on loopback and go through `docker compose exec` or `kubectl exec`. |
+| `-raft-addr`, `-raft-listen` | The address peers dial, for a node that joins later, and the address to listen on, when it differs. |
+| `-client-url` | Where clients reach this node, for leader hints and server lists. |
+| `-peer-cert`, `-peer-key`, `-peer-ca` | Mutual TLS between nodes. Both sides need a certificate from that CA. |
+| `-tls-cert`, `-tls-key`, `-tls-client-ca` | TLS for clients, and client certificates if a CA is given. |
+| `-fault-injection` | Adds `/admin/partition` for tests. Off by default, because anyone who can reach it can stop the cluster. |
+
+On `SIGTERM` a node stops accepting connections, finishes the requests it has
+(for up to 5 seconds) and exits with status 0. Logs are JSON.
+
+**When something breaks:**
+
+| Symptom | What to do |
+|---|---|
+| Alert `NoLeader` | No majority can talk to each other. Bring nodes back; nothing else can restore writes. |
+| Alert `NodeDown` | Restart it with its data directory. If the disk is gone, remove the member and add a new server under a new ID. Never start an empty disk under an old ID. |
+| A node exits with `log is corrupt` | Its disk lost acknowledged data. Remove the member and add a new server under a new ID. |
+| Alert `SlowFsync` | The disk is too slow. Past 150ms, fsyncs cause elections. |
+| `another membership change is in progress` | Wait for it. `qkv member list` shows the server that is joining. |
 
 ## Measurements
 
@@ -264,32 +422,62 @@ go build -o qkv ./cmd/qkv
 ./qkv faults -nodes 5 -trials 20
 ```
 
+**Later changes.** The figures above come from the first version, which sent
+reads through the log. The current version was compared with the one before it
+on a 4-core Linux VM with 3 nodes and 64 clients: five runs of 8 seconds each,
+alternating between the two, median and range.
+
+| Requests | Before | Now | p50 before | p50 now |
+|---|---|---|---|---|
+| All reads | 17,858/s (17,452 to 18,566) | 26,073/s (24,236 to 27,868) | 3.2ms | 2.0ms |
+| 90% reads | 17,689/s (17,534 to 18,897) | 20,406/s (20,178 to 21,991) | 3.3ms | 2.8ms |
+| All writes | 17,159/s (16,417 to 17,424) | 16,351/s (15,762 to 17,800) | 3.4ms | 3.6ms |
+
+Reads no longer wait for an fsync; writes did not change measurably. An fsync
+takes only 0.09ms on that VM, so CPU is the limit there. A read saves more on a
+slower disk, but that was not measured.
+
+The fault run on the same VM, with 16 clients writing:
+
+| Scenario | 5 nodes | 3 nodes |
+|---|---|---|
+| Kill the leader, 20 times: time to the next acknowledged write | p50 169ms, p95 244ms, max 255ms | p50 193ms, p95 264ms, max 267ms |
+| Replace a dead server while clients write | 169ms, 0 of 33,051 writes failed | 236ms, 0 of 39,944 writes failed |
+| Read back every write acknowledged around the partitions and the replacement | 0 of 123,684 missing | 0 of 149,988 missing |
+
+Writes from the leader kills are timed but not read back here; the simulator
+checks that a leader crash loses nothing.
+
 ## Limits
 
-- **Fixed membership.** There are no membership changes.
-- **No pre-vote.** A node that rejoins after a partition with a higher term
-  forces the leader to step down and causes an election.
-- **Reads go through the log.** There is no ReadIndex or lease, so each read
-  costs a log append and an fsync.
-- **Sessions never expire.** The session table grows with the number of
-  distinct clients.
+- **One change at a time.** Membership changes add or remove one server; there
+  is no joint consensus. Nothing replaces a failed server automatically.
 - **Whole-state snapshots.** The state machine lives in memory. A snapshot
   is a JSON copy of the whole state, sent in one message rather than in
-  chunks.
-- **Corruption looks like a torn write.** A checksum failure in the log is
-  treated as a torn tail write, so corruption of already-synced data is not
-  told apart from a crash.
+  chunks, so this suits small data sets.
+- **Damage to the last batch looks like a torn write.** If the disk corrupts
+  the most recent batch after it was synced, recovery cannot tell that from a
+  crash.
+- **A disk swapped under an old ID is not detected.** The node would join as if
+  it had never voted. Remove it and use a new ID instead.
 - **No power-loss testing.** Every crash tested was a process crash.
   Go cannot fsync a directory on Windows, so there a newly created log or a
   renamed snapshot may not survive a power failure until NTFS flushes its
-  metadata. Other systems fsync the directory.
-- **Simulated disk crashes** lose a suffix of unsynced bytes. They do not
-  reorder or corrupt sectors, and they treat renames as durable.
+  metadata. Other systems fsync the directory. The simulated disk treats
+  renames as durable.
+- **Two clusters with the same name can still mix.** The name guards against
+  accidents. Only certificates from a CA of its own keep a cluster closed.
 - **Simulated partitions in `qkv faults`** are injected by the node's
-  transport, which drops traffic to and from blocked peers through an
-  unauthenticated admin endpoint, not by the operating system.
+  transport, not by the operating system.
 - **Single-machine measurements.** Benchmarks ran over loopback on one
   machine, so they include no real network latency.
-- **No security.** There is no authentication or TLS.
-- **Race detector not run.** The Go race detector needs cgo, which was not
-  available on the test machine.
+- **TLS is optional, and there is no per-client authorization.** Without the
+  certificate flags, traffic is plaintext and unauthenticated. Any client
+  that can connect can read and write every key. Certificates are read once,
+  so rotating them needs a restart.
+- **Dead connections off Linux.** Other systems have no equivalent of the
+  one-second limit here, so a peer whose machine vanished is noticed only
+  when the operating system gives up on the connection.
+- **No upgrade path from the first version.** The log and snapshot formats
+  changed, and a node refuses to open the old ones.
+- **Never run in production.** No one depends on it. Use etcd for that.

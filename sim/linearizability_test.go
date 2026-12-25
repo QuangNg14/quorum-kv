@@ -78,9 +78,9 @@ func TestLinearizableUnderFaults(t *testing.T) {
 	}
 	var runs, ops, acked, unknown, reads, puts, cas, casOK int
 	var total Stats
-	for _, cfg := range configs {
+	for i, cfg := range configs {
 		for seed := range uint64(seeds) {
-			c := New(seed, cfg.nodes, cfg.snapshotEvery)
+			c := New(seed, cfg)
 			c.Faults = true
 			c.AddClients(5, 3)
 			c.RunFor(5_000)
@@ -132,7 +132,7 @@ func TestLinearizableUnderFaults(t *testing.T) {
 			}
 			result, info := porcupine.CheckOperationsVerbose(kvModel, pops, time.Minute)
 			if result != porcupine.Ok {
-				path := filepath.Join(os.TempDir(), fmt.Sprintf("quorum-kv-n%d-s%d-seed%d.html", cfg.nodes, cfg.snapshotEvery, seed))
+				path := filepath.Join(os.TempDir(), fmt.Sprintf("quorum-kv-config%d-seed%d.html", i, seed))
 				porcupine.VisualizePath(kvModel, info, path)
 				t.Fatalf("%+v seed=%d: history of %d operations is %s; visualization: %s",
 					cfg, seed, len(pops), result, path)
