@@ -266,21 +266,21 @@ func failover(c *cluster, hc *http.Client, trials int) error {
 // the new one is needed for a majority, so that a majority made up only on
 // paper would show.
 func replace(c *cluster, hc *http.Client, clients int) error {
-	leader, err := c.waitLeader(10 * time.Second)
-	if err != nil {
-		return err
-	}
-	dead := leader%c.n + 1
 	w := &writeLog{acked: map[string]string{}, unknown: map[string]string{}}
 	var took time.Duration
-	var id int
+	var dead, id int
 	changed := make(chan error, 1)
 	go func() {
 		changed <- func() error {
 			time.Sleep(time.Second)
+			leader, err := c.waitLeader(10 * time.Second)
+			if err != nil {
+				return err
+			}
+			dead = leader%c.n + 1
 			c.kill(dead)
 			start := time.Now()
-			if _, err := member("http://"+c.nodes[leader-1].admin, []string{"remove", fmt.Sprint(dead)}); err != nil {
+			if err := c.change("remove", fmt.Sprint(dead)); err != nil {
 				return err
 			}
 			if id, err = c.reserve(); err != nil {
@@ -289,7 +289,7 @@ func replace(c *cluster, hc *http.Client, clients int) error {
 			if err := c.start(id); err != nil {
 				return err
 			}
-			_, err := member("http://"+c.nodes[leader-1].admin, []string{"add", fmt.Sprint(id), c.nodes[id-1].raft})
+			err = c.change("add", fmt.Sprint(id), c.nodes[id-1].raft)
 			took = time.Since(start)
 			return err
 		}()
@@ -297,6 +297,10 @@ func replace(c *cluster, hc *http.Client, clients int) error {
 	acked, failed := writeFor(c, hc, clients, 5*time.Second, "replace", w)
 	if err := <-changed; err != nil {
 		return fmt.Errorf("replacing node %d: %w", dead, err)
+	}
+	leader, err := c.waitLeader(10 * time.Second)
+	if err != nil {
+		return err
 	}
 	s, err := c.status(leader)
 	if err != nil {

@@ -149,6 +149,26 @@ func (c *cluster) waitLeader(timeout time.Duration) (int, error) {
 	return 0, errors.New("no leader elected")
 }
 
+// change runs one membership command on the node that leads. That node may stop
+// leading at any moment, for example when a busy machine stalls it, so a 503
+// goes to its successor. Asking twice is safe: a change that was already made
+// succeeds at once.
+func (c *cluster) change(args ...string) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		leader, err := c.waitLeader(time.Until(deadline))
+		if err != nil {
+			return err
+		}
+		_, err = member("http://"+c.nodes[leader-1].admin, args)
+		var refused *callError
+		if !errors.As(err, &refused) || refused.code != http.StatusServiceUnavailable || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // partition splits the nodes into groups that cannot reach each other.
 // Calling it with all nodes in one group heals the network.
 func (c *cluster) partition(groups ...[]int) error {

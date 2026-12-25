@@ -50,6 +50,14 @@ func member(admin string, args []string) (string, error) {
 	return "", errors.New("want list, add ID HOST:PORT, or remove ID")
 }
 
+// callError is an answer other than 200.
+type callError struct {
+	code int
+	msg  string
+}
+
+func (e *callError) Error() string { return e.msg }
+
 func call(method, url string, body any) (string, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
@@ -73,10 +81,10 @@ func call(method, url string, body any) (string, error) {
 	}
 	var r server.Response
 	if json.Unmarshal(b, &r) != nil {
-		return "", fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(b))
+		r.Error = fmt.Sprintf("%s: %s", resp.Status, bytes.TrimSpace(b))
 	}
 	if r.Leader != 0 {
-		return "", fmt.Errorf("%s; the leader is node %d", r.Error, r.Leader)
+		r.Error += fmt.Sprintf("; the leader is node %d", r.Leader)
 	}
-	return "", errors.New(r.Error)
+	return "", &callError{resp.StatusCode, r.Error}
 }
