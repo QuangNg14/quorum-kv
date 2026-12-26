@@ -45,7 +45,8 @@ sends one message to each follower.
 **In the browser**, with nothing to install: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/QuangNg14/quorum-kv?quickstart=1)
 
 Or here, with Docker. This stops the leader of a cluster while clients write, puts
-a new server in its place, and reads every acknowledged write back:
+a new server in its place, and reads back every write that one tracked client had
+acknowledged:
 
 ```
 docker build -t quorum-kv .
