@@ -42,6 +42,28 @@ sends one message to each follower.
 
 ## Try it
 
+**In the browser**, with nothing to install: [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/QuangNg14/quorum-kv?quickstart=1)
+
+Or here, with Docker. This stops the leader of a cluster while clients write, puts
+a new server in its place, and reads every acknowledged write back:
+
+```
+docker build -t quorum-kv .
+./scripts/failover-demo.sh
+```
+
+```
+  0.0s  three nodes are up and node1 leads
+  0.2s  8 clients read and write, and one more writes demo-1, demo-2, ...
+ 15.2s  stopping node1, the leader
+ 15.5s  node2 leads now
+ 21.5s  node1 is removed and node4, a new server, has taken its place
+ 35.5s  longest pause between acknowledged writes after the leader stopped: 205 ms
+ 35.5s  2666 of 2666 acknowledged writes read back
+```
+
+**One step at a time:**
+
 ```
 docker compose up -d --build
 curl -X POST localhost:8001/kv -d '{"kind":"put","key":"city","value":"Houston"}'
