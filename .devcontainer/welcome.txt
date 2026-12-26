@@ -1,0 +1,12 @@
+
+Stop the leader of a three-node cluster while clients write, put a new server in its place, and check that every
+acknowledged write is still there. It takes about 40 seconds:
+
+  scripts/failover-demo.sh
+
+The dashboard is on port 3000 (PORTS tab, "Grafana"). Then talk to the cluster yourself. A node that does not lead
+answers with the address of the one that does:
+
+  curl -X POST localhost:8001/kv -d '{"kind":"put","key":"city","value":"Houston"}'
+  curl -X POST localhost:8001/kv -d '{"kind":"get","key":"city"}'
+

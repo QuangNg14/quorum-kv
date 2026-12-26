@@ -1,0 +1,11 @@
+// "Open in Codespaces" prepares the failover demo. .github/workflows/codespaces.yml tests it.
+{
+  "name": "Quorum KV",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "features": { "ghcr.io/devcontainers/features/docker-in-docker:4": {} },
+  "postCreateCommand": ".devcontainer/start.sh",
+  "postAttachCommand": "cat .devcontainer/welcome.txt",
+  "forwardPorts": [3000],
+  "portsAttributes": { "3000": { "label": "Grafana", "onAutoForward": "notify" } },
+  "otherPortsAttributes": { "onAutoForward": "ignore" }
+}
